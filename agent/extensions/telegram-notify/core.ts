@@ -342,3 +342,32 @@ export function formatSettledMessage(
 	if (turns !== undefined && turns > 0) parts.push(`${turns} turn${turns === 1 ? "" : "s"}`);
 	return parts.join(" · ");
 }
+
+/** Truncation limit for the last assistant message quoted in the ping. */
+export const SNIPPET_CHARS = 300;
+
+/**
+ * Extract the text of the last assistant message for the settle ping,
+ * truncated to maxChars (single trailing ellipsis when cut). Returns
+ * undefined for non-assistant, empty, or malformed messages. Text-only:
+ * thinking/toolCall blocks are ignored. Sent with parse_mode none, so the
+ * snippet shows raw markdown — deterministic and injection-safe.
+ */
+export function assistantSnippet(message: unknown, maxChars = SNIPPET_CHARS): string | undefined {
+	const m = message as { role?: unknown; content?: unknown } | undefined;
+	if (!m || m.role !== "assistant" || !Array.isArray(m.content)) return undefined;
+	const texts: string[] = [];
+	for (const block of m.content) {
+		if (
+			block && typeof block === "object" &&
+			(block as { type?: unknown }).type === "text" &&
+			typeof (block as { text?: unknown }).text === "string"
+		) {
+			texts.push((block as { text: string }).text);
+		}
+	}
+	const joined = texts.join("\n").trim();
+	if (!joined) return undefined;
+	if (joined.length <= maxChars) return joined;
+	return joined.slice(0, maxChars - 1).trimEnd() + "…";
+}

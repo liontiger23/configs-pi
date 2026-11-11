@@ -29,6 +29,7 @@ import { Type } from "typebox";
 import { join } from "node:path";
 import {
 	AUTH_KEY,
+	assistantSnippet,
 	buildConfig,
 	discoverChatId,
 	formatSettledMessage,
@@ -69,6 +70,7 @@ export default function telegramNotifyExtension(pi: ExtensionAPI) {
 	let runStartedAt: number | undefined;
 	let turnCount = 0;
 	let lastOutcome: "completed" | "aborted" | "error" = "completed";
+	let lastAssistantText: string | undefined;
 
 	function setArmedWidget(ui: { setWidget?: (id: string, lines: string[] | undefined) => void }, on: boolean) {
 		try {
@@ -82,11 +84,13 @@ export default function telegramNotifyExtension(pi: ExtensionAPI) {
 		runStartedAt = Date.now();
 		turnCount = 0;
 		lastOutcome = "completed";
+		lastAssistantText = undefined;
 	});
 
 	pi.on("turn_end", async (event) => {
 		turnCount++;
 		lastOutcome = event.outcome;
+		lastAssistantText = assistantSnippet(event.message);
 	});
 
 	pi.on("agent_settled", async (event, ctx) => {
@@ -113,7 +117,9 @@ export default function telegramNotifyExtension(pi: ExtensionAPI) {
 			}
 			try {
 				const sessionName = ctx.sessionManager?.getSessionName?.() ?? pi.getSessionName?.();
-				const body = `${formatSettledMessage(outcome, durationMs, turns)}\n\n${signature("none", ctx, sessionName)}`;
+				let body = formatSettledMessage(outcome, durationMs, turns);
+				if (lastAssistantText) body += `\n\n${lastAssistantText}`;
+				body += `\n\n${signature("none", ctx, sessionName)}`;
 				const send = sendText(cfg.token, cfg.chatId, body, "none", false);
 				const timeout = new Promise<null>((resolve) => setTimeout(() => resolve(null), 15_000));
 				const r = (await Promise.race([send, timeout])) ?? { ok: false as const, error: "timed out after 15s" };

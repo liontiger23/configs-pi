@@ -15,6 +15,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+	assistantSnippet,
 	buildConfig,
 	escapeFor,
 	formatDuration,
@@ -25,6 +26,7 @@ import {
 	signature,
 	splitMessage,
 	writeCredential,
+	SNIPPET_CHARS,
 } from "../extensions/telegram-notify/core.ts";
 
 // ── shortenDir ──────────────────────────────────────────────────────────
@@ -167,6 +169,28 @@ assert.equal(escapeFor("MarkdownV2", "1.2-3_4"), "1\\.2\\-3\\_4");
 	// markdown-free: safe to send with parse_mode none alongside the signature
 	const msg = formatSettledMessage("done", 1000, 2);
 	assert.equal(markdownToTelegramHtml(msg), msg);
+}
+
+// ── assistantSnippet ─────────────────────────────────────────────
+{
+	assert.equal(assistantSnippet({ role: "assistant", content: [{ type: "text", text: "  hello  " }] }), "hello");
+	assert.equal(assistantSnippet({ role: "assistant", content: [{ type: "text", text: "a" }, { type: "text", text: "b" }] }), "a\nb");
+	assert.equal(assistantSnippet({ role: "assistant", content: [{ type: "thinking", thinking: "secret" }, { type: "text", text: "answer" }] }), "answer");
+	assert.equal(assistantSnippet({ role: "assistant", content: [{ type: "toolCall", id: "x" }] }), undefined);
+	assert.equal(assistantSnippet({ role: "assistant", content: [] }), undefined);
+	assert.equal(assistantSnippet({ role: "user", content: [{ type: "text", text: "no" }] }), undefined);
+	assert.equal(assistantSnippet(undefined), undefined);
+	assert.equal(assistantSnippet("garbage"), undefined);
+
+	// truncation: one line, single ellipsis, within limit
+	const long = "x".repeat(SNIPPET_CHARS + 50);
+	const cut = assistantSnippet({ role: "assistant", content: [{ type: "text", text: long }] });
+	assert.ok(cut!.length <= SNIPPET_CHARS);
+	assert.ok(cut!.endsWith("…"));
+	assert.equal(cut!.length, SNIPPET_CHARS);
+	// text at exactly the limit is not truncated
+	const exact = "y".repeat(SNIPPET_CHARS);
+	assert.equal(assistantSnippet({ role: "assistant", content: [{ type: "text", text: exact }] }), exact);
 }
 
 // ── sendText against a stubbed fetch (split + failure semantics) ────────
