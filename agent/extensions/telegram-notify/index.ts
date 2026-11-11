@@ -15,6 +15,8 @@
  * - SIGNATURE: every message gets a deterministic header (hostname ·
  *   directory · session name · session id) computed by core.signature() —
  *   never by the model, so it cannot spoof or forget it.
+ * - ONE-SHOT ARMING: /telegram-notify arms a session-scoped ping that fires
+ *   once on the next agent_settled and disarms. State lives in memory only.
  * - LONG TEXTS: sent as a .txt document (asDocument=true) or split into
  *   <=4096-char chunks at paragraph boundaries.
  * - LAYOUT: this directory (index.ts + core.ts) so pi loads only the
@@ -29,12 +31,15 @@ import {
 	AUTH_KEY,
 	buildConfig,
 	discoverChatId,
+	formatSettledMessage,
 	markdownToTelegramHtml,
 	resolveKey,
 	sendDocument,
 	sendText,
+	settleEmoji,
 	signature,
 	tgApi,
+	type SettleOutcome,
 	writeCredential,
 	type NotifyCredential,
 } from "./core.ts";
@@ -57,6 +62,106 @@ function text_(s: string) {
 }
 
 export default function telegramNotifyExtension(pi: ExtensionAPI) {
+	// ── One-shot settle notification (/telegram-notify) ──────────────────
+	// Session-scoped state: armed flag, run timing, last turn outcome.
+	// Never persisted — a fresh session is always unarmed.
+	let armed = false;
+	let runStartedAt: number | undefined;
+	let turnCount = 0;
+	let lastOutcome: "completed" | "aborted" | "error" = "completed";
+
+	function setArmedWidget(ui: { setWidget?: (id: string, lines: string[] | undefined) => void }, on: boolean) {
+		try {
+			ui.setWidget?.("telegram-notify", on ? ["🔔 telegram-notify armed — fires once when the current run finishes"] : undefined);
+		} catch {
+			// widget is cosmetic; never let it break arming
+		}
+	}
+
+	pi.on("agent_start", async () => {
+		runStartedAt = Date.now();
+		turnCount = 0;
+		lastOutcome = "completed";
+	});
+
+	pi.on("turn_end", async (event) => {
+		turnCount++;
+		lastOutcome = event.outcome;
+	});
+
+	pi.on("agent_settled", async (event, ctx) => {
+		if (!armed) return;
+		// one-shot: disarm before anything else so a failure can never loop
+		armed = false;
+		setArmedWidget(ctx.ui, false);
+
+		const outcome: SettleOutcome = event.aborted ? "interrupted" : lastOutcome === "error" ? "error" : "done";
+		const durationMs = runStartedAt !== undefined ? Date.now() - runStartedAt : undefined;
+		const turns = turnCount;
+
+		// fire-and-forget: agent_settled handlers are awaited before the next
+		// run starts, so never block on the network here. A failed or timed-out
+		// send is reported locally, not retried.
+		void (async () => {
+			const cfg = await buildConfig(readStoredCredential(AUTH_KEY) as NotifyCredential | undefined, {
+				token: process.env.TELEGRAM_NOTIFY_BOT_TOKEN,
+				chatId: process.env.TELEGRAM_NOTIFY_CHAT_ID,
+			});
+			if ("error" in cfg) {
+				ctx.ui.notify(`telegram-notify: not sent — ${cfg.error}`, "error");
+				return;
+			}
+			try {
+				const sessionName = ctx.sessionManager?.getSessionName?.() ?? pi.getSessionName?.();
+				const body = `${formatSettledMessage(outcome, durationMs, turns)}\n\n${signature("none", ctx, sessionName)}`;
+				const send = sendText(cfg.token, cfg.chatId, body, "none", false);
+				const timeout = new Promise<null>((resolve) => setTimeout(() => resolve(null), 15_000));
+				const r = (await Promise.race([send, timeout])) ?? { ok: false as const, error: "timed out after 15s" };
+				if (!r.ok) ctx.ui.notify(`telegram-notify: delivery failed — ${r.error}`, "error");
+			} catch (err) {
+				ctx.ui.notify(`telegram-notify: delivery failed — ${err instanceof Error ? err.message : String(err)}`, "error");
+			}
+		})();
+	});
+
+	pi.registerCommand("telegram-notify", {
+		description: "Arm a one-shot Telegram notification for when the current run finishes (/telegram-notify off to cancel)",
+		getArgumentCompletions: () => ["off"],
+		handler: async (args, ctx) => {
+			const arg = args.trim().toLowerCase();
+			if (arg === "off") {
+				if (!armed) {
+					ctx.ui.notify("telegram-notify: nothing armed.", "info");
+					return;
+				}
+				armed = false;
+				setArmedWidget(ctx.ui, false);
+				ctx.ui.notify("telegram-notify: notification cancelled.", "info");
+				return;
+			}
+			if (arg !== "") {
+				ctx.ui.notify('Usage: /telegram-notify (arm) or /telegram-notify off (cancel). Configure the bot with /telegram-notify-setup.', "error");
+				return;
+			}
+			if (armed) {
+				ctx.ui.notify("telegram-notify: already armed — fires once when the current run finishes.", "info");
+				return;
+			}
+			// fail at arm time, not fire time: verify the bot is configured now
+			const cfg = await buildConfig(readStoredCredential(AUTH_KEY) as NotifyCredential | undefined, {
+				token: process.env.TELEGRAM_NOTIFY_BOT_TOKEN,
+				chatId: process.env.TELEGRAM_NOTIFY_CHAT_ID,
+			});
+			if ("error" in cfg) {
+				ctx.ui.notify(`telegram-notify: cannot arm — ${cfg.error}`, "error");
+				return;
+			}
+			armed = true;
+			setArmedWidget(ctx.ui, true);
+			ctx.ui.notify(`telegram-notify armed: ${settleEmoji("done")} ping to chat ${cfg.chatId} when the current run finishes.`, "info");
+		},
+	});
+
 	pi.registerTool({
 		name: "telegram_notify",
 		label: "Telegram Notify",

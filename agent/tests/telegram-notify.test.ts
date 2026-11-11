@@ -17,6 +17,8 @@ import { join } from "node:path";
 import {
 	buildConfig,
 	escapeFor,
+	formatDuration,
+	formatSettledMessage,
 	markdownToTelegramHtml,
 	sendText,
 	shortenDir,
@@ -146,6 +148,25 @@ assert.equal(escapeFor("MarkdownV2", "1.2-3_4"), "1\\.2\\-3\\_4");
 	assert.equal(markdownToTelegramHtml("var my_var = 1"), "var my_var = 1");
 	// signature line survives conversion untouched
 	assert.equal(markdownToTelegramHtml("📡 prime · ~/work/tmp-1 · (untitled) · a1b2c3d4"), "📡 prime · ~/work/tmp-1 · (untitled) · a1b2c3d4");
+}
+
+// ── formatDuration / formatSettledMessage ───────────────────────────
+{
+	assert.equal(formatDuration(0), "0s");
+	assert.equal(formatDuration(45_400), "45s"); // rounds, not truncates
+	assert.equal(formatDuration(60_000), "1m");
+	assert.equal(formatDuration(750_000), "12m 30s");
+	assert.equal(formatDuration(3_600_000), "1h");
+	assert.equal(formatDuration(3_660_000), "1h 01m");
+	assert.equal(formatDuration(-5), "0s");
+
+	assert.equal(formatSettledMessage("done", 750_000, 7), "✅ Done — pi finished · 12m 30s · 7 turns");
+	assert.equal(formatSettledMessage("interrupted", 60_000, 1), "⏹ Interrupted — pi finished · 1m · 1 turn");
+	assert.equal(formatSettledMessage("error", undefined, undefined), "🔴 Error — pi finished");
+
+	// markdown-free: safe to send with parse_mode none alongside the signature
+	const msg = formatSettledMessage("done", 1000, 2);
+	assert.equal(markdownToTelegramHtml(msg), msg);
 }
 
 // ── sendText against a stubbed fetch (split + failure semantics) ────────

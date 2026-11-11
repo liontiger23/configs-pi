@@ -273,8 +273,7 @@ export async function sendDocument(
 	filename: string,
 	silent: boolean,
 	caption?: string,
-): Promise<{ ok: boolean; messageId?: number; error?: string }> {
-	const form = new FormData();
+): Promise<{ ok: boolean; messageId?: number; error?: string }> {	const form = new FormData();
 	form.append("chat_id", chatId);
 	form.append("caption", caption ?? filename);
 	form.append("disable_notification", String(silent));
@@ -303,4 +302,43 @@ export async function discoverChatId(token: string, waitMs = 30_000): Promise<st
 		}
 	}
 	return undefined;
+}
+
+// ── One-shot settle notification ─────────────────────────────────────────
+// /telegram-notify arms a session-scoped one-shot: the next agent_settled
+// sends a single status message and disarms. The armed flag lives only in
+// extension memory — a fresh session is always unarmed, nothing is written
+// to disk. Message text is fully deterministic (never model-authored).
+
+export type SettleOutcome = "done" | "interrupted" | "error";
+
+export function formatDuration(ms: number): string {
+	if (ms < 0) ms = 0;
+	const totalSec = Math.round(ms / 1000);
+	if (totalSec < 60) return `${totalSec}s`;
+	const min = Math.floor(totalSec / 60);
+	const sec = totalSec % 60;
+	if (min < 60) return sec === 0 ? `${min}m` : `${min}m ${String(sec).padStart(2, "0")}s`;
+	const h = Math.floor(min / 60);
+	const m = min % 60;
+	return m === 0 ? `${h}h` : `${h}h ${String(m).padStart(2, "0")}m`;
+}
+
+export function settleEmoji(outcome: SettleOutcome): string {
+	return outcome === "done" ? "✅" : outcome === "interrupted" ? "⏹" : "🔴";
+}
+
+export function settleWord(outcome: SettleOutcome): string {
+	return outcome === "done" ? "Done" : outcome === "interrupted" ? "Interrupted" : "Error";
+}
+
+export function formatSettledMessage(
+	outcome: SettleOutcome,
+	durationMs: number | undefined,
+	turns: number | undefined,
+): string {
+	const parts = [`${settleEmoji(outcome)} ${settleWord(outcome)} — pi finished`];
+	if (durationMs !== undefined) parts.push(formatDuration(durationMs));
+	if (turns !== undefined && turns > 0) parts.push(`${turns} turn${turns === 1 ? "" : "s"}`);
+	return parts.join(" · ");
 }
