@@ -34,6 +34,7 @@ import {
 	assistantSnippet,
 	buildConfig,
 	discoverChatId,
+	errorDetail,
 	formatSettledMessage,
 	markdownToTelegramHtml,
 	resolveKey,
@@ -73,10 +74,11 @@ export default function telegramNotifyExtension(pi: ExtensionAPI) {
 	let turnCount = 0;
 	let lastOutcome: "completed" | "aborted" | "error" = "completed";
 	let lastAssistantText: string | undefined;
+	let lastErrorText: string | undefined;
 
 	function setArmedWidget(ui: { setWidget?: (id: string, lines: string[] | undefined) => void }, on: boolean) {
 		try {
-			ui.setWidget?.("telegram-notify", on ? ["🔔 telegram-notify armed — fires once when the current run finishes"] : undefined);
+			ui.setWidget?.("telegram-notify", on ? ["🔔 telegram-notify"] : undefined);
 		} catch {
 			// widget is cosmetic; never let it break arming
 		}
@@ -87,12 +89,14 @@ export default function telegramNotifyExtension(pi: ExtensionAPI) {
 		turnCount = 0;
 		lastOutcome = "completed";
 		lastAssistantText = undefined;
+		lastErrorText = undefined;
 	});
 
 	pi.on("turn_end", async (event) => {
 		turnCount++;
 		lastOutcome = event.outcome;
 		lastAssistantText = assistantSnippet(event.message);
+		if (event.outcome === "error") lastErrorText = errorDetail(event.message);
 	});
 
 	pi.on("agent_settled", async (event, ctx) => {
@@ -122,10 +126,14 @@ export default function telegramNotifyExtension(pi: ExtensionAPI) {
 			}
 			try {
 				const sessionName = ctx.sessionManager?.getSessionName?.() ?? pi.getSessionName?.();
-				let body = formatSettledMessage(outcome, durationMs, turns);
-				if (lastAssistantText) body += `\n\n${lastAssistantText}`;
-				body += `\n\n${signature("none", ctx, sessionName)}`;
-				const send = sendText(cfg.token, cfg.chatId, body, "none", false);
+				const parts = [formatSettledMessage(outcome, durationMs, turns)];
+				if (outcome === "error" && lastErrorText) parts.push(lastErrorText);
+				if (lastAssistantText) parts.push(lastAssistantText);
+				parts.push(signature("HTML", ctx, sessionName));
+				// full GitHub-markdown → Telegram HTML conversion, same as the tool
+				// path; the ping never sends raw unprocessed markdown
+				const body = markdownToTelegramHtml(parts.join("\n\n"));
+				const send = sendText(cfg.token, cfg.chatId, body, "HTML", false);
 				const timeout = new Promise<null>((resolve) => setTimeout(() => resolve(null), 15_000));
 				const r = (await Promise.race([send, timeout])) ?? { ok: false as const, error: "timed out after 15s" };
 				if (!r.ok) ctx.ui.notify(`telegram-notify: delivery failed — ${r.error}`, "error");

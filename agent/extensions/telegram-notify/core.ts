@@ -343,17 +343,13 @@ export function formatSettledMessage(
 	return parts.join(" · ");
 }
 
-/** Truncation limit for the last assistant message quoted in the ping. */
-export const SNIPPET_CHARS = 300;
-
 /**
- * Extract the text of the last assistant message for the settle ping,
- * truncated to maxChars (single trailing ellipsis when cut). Returns
- * undefined for non-assistant, empty, or malformed messages. Text-only:
- * thinking/toolCall blocks are ignored. Sent with parse_mode none, so the
- * snippet shows raw markdown — deterministic and injection-safe.
+ * Extract the text of the last assistant message for the settle ping.
+ * Untruncated — sendText splits at 4096 chars. Returns undefined for
+ * non-assistant, empty, or malformed messages. Text-only: thinking and
+ * toolCall blocks are ignored.
  */
-export function assistantSnippet(message: unknown, maxChars = SNIPPET_CHARS): string | undefined {
+export function assistantSnippet(message: unknown): string | undefined {
 	const m = message as { role?: unknown; content?: unknown } | undefined;
 	if (!m || m.role !== "assistant" || !Array.isArray(m.content)) return undefined;
 	const texts: string[] = [];
@@ -367,7 +363,21 @@ export function assistantSnippet(message: unknown, maxChars = SNIPPET_CHARS): st
 		}
 	}
 	const joined = texts.join("\n").trim();
-	if (!joined) return undefined;
-	if (joined.length <= maxChars) return joined;
-	return joined.slice(0, maxChars - 1).trimEnd() + "…";
+	return joined || undefined;
+}
+
+/** Truncation limit for the provider error text in an error ping. */
+export const ERROR_DETAIL_CHARS = 200;
+
+/**
+ * Extract the provider error text (AssistantMessage.errorMessage) for an
+ * error ping, truncated to maxChars with a single ellipsis. Returns
+ * undefined for absent/empty/non-string values.
+ */
+export function errorDetail(message: unknown, maxChars = ERROR_DETAIL_CHARS): string | undefined {
+	const m = message as { errorMessage?: unknown } | undefined;
+	if (!m || typeof m.errorMessage !== "string") return undefined;
+	const t = m.errorMessage.trim();
+	if (!t) return undefined;
+	return t.length <= maxChars ? t : t.slice(0, maxChars - 1).trimEnd() + "…";
 }

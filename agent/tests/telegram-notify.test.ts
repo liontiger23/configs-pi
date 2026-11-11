@@ -18,6 +18,7 @@ import {
 	assistantSnippet,
 	buildConfig,
 	escapeFor,
+	errorDetail,
 	formatDuration,
 	formatSettledMessage,
 	markdownToTelegramHtml,
@@ -26,7 +27,6 @@ import {
 	signature,
 	splitMessage,
 	writeCredential,
-	SNIPPET_CHARS,
 } from "../extensions/telegram-notify/core.ts";
 
 // ── shortenDir ──────────────────────────────────────────────────────────
@@ -182,15 +182,22 @@ assert.equal(escapeFor("MarkdownV2", "1.2-3_4"), "1\\.2\\-3\\_4");
 	assert.equal(assistantSnippet(undefined), undefined);
 	assert.equal(assistantSnippet("garbage"), undefined);
 
-	// truncation: one line, single ellipsis, within limit
-	const long = "x".repeat(SNIPPET_CHARS + 50);
-	const cut = assistantSnippet({ role: "assistant", content: [{ type: "text", text: long }] });
-	assert.ok(cut!.length <= SNIPPET_CHARS);
-	assert.ok(cut!.endsWith("…"));
-	assert.equal(cut!.length, SNIPPET_CHARS);
-	// text at exactly the limit is not truncated
-	const exact = "y".repeat(SNIPPET_CHARS);
-	assert.equal(assistantSnippet({ role: "assistant", content: [{ type: "text", text: exact }] }), exact);
+	// untruncated: anything longer than the Telegram limit passes through
+	// whole (sendText splits into chunks)
+	const huge = "x".repeat(10_000);
+	assert.equal(assistantSnippet({ role: "assistant", content: [{ type: "text", text: huge }] }), huge);
+
+	// errorDetail: from AssistantMessage.errorMessage, trimmed and truncated
+	assert.equal(errorDetail({ errorMessage: "  429 Too Many Requests  " }), "429 Too Many Requests");
+	assert.equal(errorDetail({ errorMessage: "" }), undefined);
+	assert.equal(errorDetail({}), undefined);
+	assert.equal(errorDetail({ errorMessage: 42 }), undefined);
+	assert.equal(errorDetail(undefined), undefined);
+	const longErr = "e".repeat(300);
+	const cutErr = errorDetail({ errorMessage: longErr });
+	assert.ok(cutErr!.length <= 200);
+	assert.ok(cutErr!.endsWith("…"));
+	assert.equal(cutErr!.length, 200);
 }
 
 // ── sendText against a stubbed fetch (split + failure semantics) ────────
