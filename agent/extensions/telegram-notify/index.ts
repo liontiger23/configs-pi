@@ -16,7 +16,9 @@
  *   directory · session name · session id) computed by core.signature() —
  *   never by the model, so it cannot spoof or forget it.
  * - ONE-SHOT ARMING: /telegram-notify arms a session-scoped ping that fires
- *   once on the next agent_settled and disarms. State lives in memory only.
+ *   once on the next agent_settled and disarms. A user interrupt (Esc)
+ *   disarms silently — no ping, since the user is present. State lives in
+ *   memory only.
  * - LONG TEXTS: sent as a .txt document (asDocument=true) or split into
  *   <=4096-char chunks at paragraph boundaries.
  * - LAYOUT: this directory (index.ts + core.ts) so pi loads only the
@@ -98,8 +100,11 @@ export default function telegramNotifyExtension(pi: ExtensionAPI) {
 		// one-shot: disarm before anything else so a failure can never loop
 		armed = false;
 		setArmedWidget(ctx.ui, false);
+		// a user interrupt means they are at the keyboard — disarm silently,
+		// no ping. Only done/error runs (they may have walked away) notify.
+		if (event.aborted) return;
 
-		const outcome: SettleOutcome = event.aborted ? "interrupted" : lastOutcome === "error" ? "error" : "done";
+		const outcome: SettleOutcome = lastOutcome === "error" ? "error" : "done";
 		const durationMs = runStartedAt !== undefined ? Date.now() - runStartedAt : undefined;
 		const turns = turnCount;
 
