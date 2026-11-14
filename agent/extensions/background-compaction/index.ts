@@ -40,12 +40,11 @@
  *   - `/bg-compact cancel` aborts the in-flight job; built-in compaction stays
  *     active as backstop.
  *
- * Caveats: the background summarization runs without pi's retry policy
- * (single attempt; failures fall back to the built-in path), and the deep
- * import of `prepareCompaction` is version-sensitive — if pi internals move,
- * the extension disables itself and leaves built-in compaction intact.
- * Compaction budgets come from the "compaction" settings section
- * (modelOverrides are not resolved here).
+ * Caveats: the deep import of `prepareCompaction` is version-sensitive — if pi
+ * internals move, the extension disables itself and leaves built-in compaction
+ * intact. Retries of the summarization call follow the `retry` settings section
+ * (same policy the built-in path uses). Compaction budgets come from the
+ * "compaction" settings section (modelOverrides are not resolved here).
  *
  * Try it: /bg-compact starts a job immediately, ignoring the threshold;
  * /bg-compact cancel aborts one in flight.
@@ -139,6 +138,24 @@ export default function (pi: ExtensionAPI) {
 			| Partial<typeof DEFAULT_COMPACTION_SETTINGS>
 			| undefined;
 		return { ...DEFAULT_COMPACTION_SETTINGS, ...fromSettings };
+	};
+
+	/**
+	 * Retry policy for the summarization call: the `retry` settings section,
+	 * the same source the built-in compaction path uses. Per-field defaults
+	 * mirror pi's SETTINGS_DEFAULTS; `enabled: false` means no retries, which
+	 * retryAssistantCall handles itself.
+	 */
+	const getRetryPolicy = () => {
+		const r = pi.getSettings()?.retry as
+			| Partial<{ enabled: boolean; maxRetries: number; baseDelayMs: number; maxAgentDelayMs: number }>
+			| undefined;
+		return {
+			enabled: r?.enabled ?? true,
+			maxRetries: r?.maxRetries ?? 3,
+			baseDelayMs: r?.baseDelayMs ?? 2_000,
+			maxAgentDelayMs: r?.maxAgentDelayMs ?? 60_000,
+		};
 	};
 
 	const latestCompactionId = (ctx: ExtensionContext): string | null => {
@@ -426,6 +443,7 @@ export default function (pi: ExtensionAPI) {
 					thinkingLevel: typeof ctx.thinkingLevel,
 					streamFn: undefined,
 					env: Record<string, string> | undefined,
+					retry: { enabled: boolean; maxRetries: number; baseDelayMs: number; maxAgentDelayMs?: number },
 				) => Promise<CompactionResult>)(
 					preparation,
 					model,
@@ -436,6 +454,7 @@ export default function (pi: ExtensionAPI) {
 					ctx.thinkingLevel,
 					undefined,
 					auth.env,
+					getRetryPolicy(),
 				);
 
 				const pendingJob: BgJob = {
