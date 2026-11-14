@@ -5,6 +5,7 @@
   "defaultModel": "~z-ai/glm-flash-latest",
   "compactionThreshold": 120000,
   "packages": [],
+  "defaultTools": ["+codemode"],
   "defaultThinkingLevel": "high",
   "hideThinkingBlock": false,
   "fullscreenCopyOnSelect": false,
