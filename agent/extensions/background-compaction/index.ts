@@ -29,12 +29,16 @@
  *
  * Safety nets:
  *   - If the built-in threshold compaction fires while the job is in flight,
- *     `session_before_compact` hands over the ready result (or awaits the
- *     pending one — bounded, and strictly cheaper than a cold compaction).
- *     "overflow" recovery and manual /compact are never intercepted.
+ *     `session_before_compact` hands over the ready result (or waits for the
+ *     pending one, capped at HANDOVER_TIMEOUT_MS — then lets the built-in
+ *     path run cold). "overflow" recovery and manual /compact are never
+ *     intercepted.
  *   - If the job fails, the built-in machinery remains untouched as backstop.
- *   - Jobs are discarded if the session was replaced or the branch moved
- *     (/tree navigation) before they could be applied.
+ *   - Jobs are discarded when they can no longer be applied: session replaced,
+ *     branch moved (/tree navigation), or a built-in compaction landed first.
+ *     Stale jobs are cleared at the next boundary so they cannot block new ones.
+ *   - `/bg-compact cancel` aborts the in-flight job; built-in compaction stays
+ *     active as backstop.
  *
  * Caveats: the background summarization runs without pi's retry policy
  * (single attempt; failures fall back to the built-in path), and the deep
@@ -43,7 +47,8 @@
  * Compaction budgets come from the "compaction" settings section
  * (modelOverrides are not resolved here).
  *
- * Try it: /bg-compact starts a job immediately, ignoring the threshold.
+ * Try it: /bg-compact starts a job immediately, ignoring the threshold;
+ * /bg-compact cancel aborts one in flight.
  */
 
 import { createRequire } from "node:module";
@@ -68,6 +73,8 @@ import {
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SPINNER_INTERVAL_MS = 120;
 const DONE_STATUS_MS = 8_000;
+/** Cap on how long session_before_compact waits for a pending background job. */
+const HANDOVER_TIMEOUT_MS = 30_000;
 
 /** Compact duration, same format as the turn-timer extension. */
 function formatDuration(ms: number): string {
@@ -230,6 +237,44 @@ export default function (pi: ExtensionAPI) {
 			doneTimer = null;
 		}
 		if (latestCtx) clearWidget(latestCtx);
+	};
+
+	/** Abort and discard the in-flight (or ready-to-apply) job. Returns true if there was one. */
+	const cancelJob = (ctx: ExtensionContext): boolean => {
+		const j = job;
+		if (!j) return false;
+		// Clear first so the promise's rejection handler sees a different job
+		// and stays quiet about the abort.
+		job = null;
+		j.abort.abort();
+		showDoneWidget(ctx, "✕ background compaction cancelled — built-in compaction stays active");
+		updateGauge(ctx);
+		return true;
+	};
+
+	/**
+	 * Abort + clear a job that can never be applied anymore: session replaced,
+	 * branch moved away from the snapshot tip or cut point (/tree navigation),
+	 * or a built-in compaction landed meanwhile. Without this, a stale job
+	 * would block all future starts (maybeStartJob bails while `job` is set).
+	 */
+	const discardIfStale = (ctx: ExtensionContext) => {
+		const j = job;
+		if (!j || j.applied) return;
+		const ids =
+			ctx.sessionManager.getSessionId() === j.sessionId
+				? new Set(ctx.sessionManager.getBranch().map((e) => e.id))
+				: null;
+		const stale =
+			ids === null ||
+			(j.snapshotTipId !== null && !ids.has(j.snapshotTipId)) ||
+			(j.result !== undefined && !ids.has(j.result.firstKeptEntryId)) ||
+			latestCompactionId(ctx) !== j.prevCompactionId;
+		if (stale) {
+			job = null;
+			j.abort.abort();
+			stopSpinner();
+		}
 	};
 
 	// ---------- job lifecycle ----------
@@ -426,7 +471,7 @@ export default function (pi: ExtensionAPI) {
 
 				if (ctx.hasUI) {
 					ctx.ui.notify(
-						`Background compaction started (~${formatTokens(preparation.tokensBefore)} tokens) — session keeps running`,
+						`Background compaction started (~${formatTokens(preparation.tokensBefore)} tokens) — /bg-compact cancel to stop`,
 						"info",
 					);
 				}
@@ -478,7 +523,13 @@ export default function (pi: ExtensionAPI) {
 	const tryApply = (ctx: ExtensionContext): { entries: SessionBoundaryDraft[] } | undefined => {
 		latestCtx = ctx;
 		const j = job;
-		if (!j?.result || !isApplicable(ctx, j, j.result)) return undefined;
+		if (!j?.result) return undefined;
+		if (!isApplicable(ctx, j, j.result)) {
+			// Result can never be applied (branch moved / built-in compaction
+			// landed) — discard so it cannot block future jobs.
+			job = null;
+			return undefined;
+		}
 		j.applied = true;
 		job = null;
 		doneWidget(ctx, j);
@@ -493,13 +544,22 @@ export default function (pi: ExtensionAPI) {
 		// /compact keep their built-in semantics.
 		if (event.reason !== "threshold" || !job || job.applied) return undefined;
 		const j = job;
-		let result: CompactionResult;
-		try {
-			result = await j.promise; // bounded wait; strictly cheaper than a cold compaction
-		} catch {
-			return undefined; // failed: let the built-in path run cold
+		// Hand over the ready result; if it is still pending, wait — but bounded:
+		// a stalled background call must not stall pi's compaction. On timeout the
+		// built-in path runs cold and the (now stale) job is discarded at the next
+		// boundary via discardIfStale.
+		let result: CompactionResult | undefined = j.result;
+		if (!result) {
+			result = await Promise.race([
+				j.promise.catch(() => undefined),
+				new Promise<undefined>((resolve) => setTimeout(resolve, HANDOVER_TIMEOUT_MS)),
+			]);
 		}
-		if (event.signal?.aborted || !isApplicable(ctx, j, result)) return undefined;
+		if (!result || event.signal?.aborted) return undefined;
+		if (!isApplicable(ctx, j, result)) {
+			if (job === j) job = null; // stale result — discard instead of blocking future jobs
+			return undefined; // let the built-in path run cold
+		}
 		j.applied = true;
 		job = null;
 		doneWidget(ctx, j);
@@ -515,6 +575,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("turn_end", async (_event, ctx) => {
+		discardIfStale(ctx);
 		maybeStartJob(ctx);
 		updateGauge(ctx);
 		return tryApply(ctx);
@@ -634,14 +695,35 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("bg-compact", {
-		description: "Start a background compaction now (ignores the token threshold)",
-		handler: async (_args, ctx) => {
-			latestCtx = ctx as ExtensionContext;
-			if (job) {
-				ctx.ui.notify("Background compaction already in flight", "warning");
+		description: "Start a background compaction now (ignores the token threshold); `cancel` aborts one in flight",
+		handler: async (args, ctx) => {
+			const extCtx = ctx as ExtensionContext;
+			latestCtx = extCtx;
+			const arg = args?.trim().toLowerCase();
+			if (arg === "cancel" || arg === "stop") {
+				if (cancelJob(extCtx)) {
+					ctx.ui.notify("Background compaction cancelled — built-in compaction stays active", "info");
+				} else {
+					ctx.ui.notify("No background compaction in flight", "warning");
+				}
 				return;
 			}
-			maybeStartJob(ctx as ExtensionContext, true);
+			if (startInFlight) {
+				ctx.ui.notify("Background compaction is starting — /bg-compact cancel to stop it", "warning");
+				return;
+			}
+			if (job) {
+				ctx.ui.notify("Background compaction already in flight — /bg-compact cancel to stop it", "warning");
+				return;
+			}
+			if (deepImportBroken) {
+				ctx.ui.notify(
+					"Background compaction unavailable: cannot load prepareCompaction (pi internals moved)",
+					"error",
+				);
+				return;
+			}
+			maybeStartJob(extCtx, true);
 			if (!job && !startInFlight) {
 				ctx.ui.notify("Nothing to compact (session too small or already compacted)", "warning");
 			}
