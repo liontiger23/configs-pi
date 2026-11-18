@@ -6,19 +6,16 @@
  *
  * - web_search: Exa via the keyless MCP HTTP endpoint as the primary general
  *   backend (was 9/9 reliable where DDG failed 9/14 in real usage), DuckDuckGo
- *   HTML endpoint as fallback. Queries targeting Hacker News, Wikipedia, or
- *   Stack Overflow route to those sites' official APIs — automatically
- *   (`source: "auto"` detection on `site:` operators / site mentions) or
- *   explicitly via the `source` parameter.
- * - web_fetch: page → clean text. HN item URLs render through the Algolia
- *   API (HN's table-heavy markup defeats w3m); everything else goes
- *   curl-style fetch + w3m, with Jina Reader as fallback for JS-heavy or
- *   bot-blocked pages.
+ *   HTML endpoint as fallback. No site-specific API special cases — Exa routes
+ *   site-targeted queries well on its own, and web_fetch's Jina fallback
+ *   handles bot-blocked sites.
+ * - web_fetch: page → clean text via w3m, with Jina Reader as fallback for
+ *   JS-heavy or bot-blocked pages.
  *
  * Every failure is reported as "provider failed", never "no results exist".
  *
  * Layout: index.ts holds tool wiring + network calls; core.ts is pure
- * (parsing/detection/formatting) and unit-tested in tests/web-search.test.ts.
+ * (parsing/formatting) and unit-tested in tests/web-search.test.ts.
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -28,17 +25,11 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-	cleanRich,
-	cleanSourceQuery,
-	detectSource,
 	exaResultsFrom,
 	formatResults,
-	hnItemId,
 	parseDdgHtml,
-	renderHnItem,
 	truncateText,
 	USER_AGENT,
-	type KnownSource,
 	type SearchResult,
 } from "./core.ts";
 
@@ -49,15 +40,9 @@ const DEFAULT_MAX_CHARS = 20_000;
 const SearchParams = Type.Object({
 	query: Type.String({ description: "Search query" }),
 	count: Type.Optional(Type.Number({ description: "Maximum number of results (default 8, max 20)" })),
-	source: Type.Optional(
-		StringEnum(["auto", "web", "hn", "wikipedia", "stackoverflow"] as const, {
-			description:
-				'Result source. auto (default): detect from the query (site: operator or site mention) and use the site API when matched, else general web search; web: force general web search; hn / wikipedia / stackoverflow: use that site\'s official API',
-		}),
-	),
 	provider: Type.Optional(
 		StringEnum(["auto", "exa", "ddg"] as const, {
-			description: 'Backend for general web results: auto (default) = Exa, fall back to DuckDuckGo on failure',
+			description: 'Search backend: auto (default) = Exa, fall back to DuckDuckGo on failure',
 		}),
 	),
 });
@@ -85,12 +70,6 @@ async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: numbe
 		clearTimeout(timer);
 		done();
 	}
-}
-
-async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T> {
-	const res = await fetchWithTimeout(url, { headers: { "User-Agent": USER_AGENT } }, 15_000, signal);
-	if (!res.ok) throw new Error(`HTTP ${res.status} from ${new URL(url).host}`);
-	return (await res.json()) as T;
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -160,88 +139,7 @@ async function withRetry(fn: () => Promise<SearchResult[]>, signal?: AbortSignal
 	return undefined;
 }
 
-// ── Site-specific API searches ─────────────────────────────────────────
-
-interface HnSearchHit {
-	objectID?: string;
-	title?: string;
-	url?: string | null;
-	author?: string;
-	points?: number | null;
-	created_at?: string;
-	story_text?: string | null;
-}
-
-async function searchHn(query: string, count: number, signal?: AbortSignal): Promise<SearchResult[]> {
-	const q = cleanSourceQuery(query, "hn");
-	const data = await fetchJson<{ hits?: HnSearchHit[] }>(
-		`https://hn.algolia.com/api/v1/search?query=${encodeURIComponent(q)}&hitsPerPage=${count}&tags=story`,
-		signal,
-	);
-	return (data.hits ?? []).map((h) => ({
-		title: h.title ?? "(untitled)",
-		url: h.url || (h.objectID ? `https://news.ycombinator.com/item?id=${h.objectID}` : ""),
-		meta: [
-			h.points != null ? `${h.points} points` : undefined,
-			h.author ? `by ${h.author}` : undefined,
-			h.created_at?.slice(0, 10),
-		].filter(Boolean).join(" · "),
-		snippet: h.story_text ? cleanRich(h.story_text).slice(0, 300) : undefined,
-	}));
-}
-
-async function searchWikipedia(query: string, count: number, signal?: AbortSignal): Promise<SearchResult[]> {
-	const q = cleanSourceQuery(query, "wikipedia");
-	const data = await fetchJson<{ query?: { search?: Array<{ title: string; snippet?: string }> } }>(
-		`https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(q)}&format=json&srlimit=${count}`,
-		signal,
-	);
-	return (data.query?.search ?? []).map((s) => ({
-		title: s.title,
-		url: `https://en.wikipedia.org/wiki/${encodeURIComponent(s.title.replace(/ /g, "_"))}`,
-		snippet: s.snippet ? cleanRich(s.snippet) : undefined,
-	}));
-}
-
-async function searchStackOverflow(query: string, count: number, signal?: AbortSignal): Promise<SearchResult[]> {
-	const q = cleanSourceQuery(query, "stackoverflow");
-	const data = await fetchJson<{ items?: Array<{ title: string; link: string; score?: number; is_answered?: boolean; tags?: string[]; excerpt?: string }> }>(
-		`https://api.stackexchange.com/2.3/search/advanced?order=desc&sort=relevance&q=${encodeURIComponent(q)}&site=stackoverflow&pagesize=${count}`,
-		signal,
-	);
-	return (data.items ?? []).map((it) => ({
-		title: cleanRich(it.title),
-		url: it.link,
-		meta: [
-			it.score != null ? `${it.score} points` : undefined,
-			it.is_answered ? "answered" : "unanswered",
-			it.tags?.length ? `tags: ${it.tags.slice(0, 4).join(", ")}` : undefined,
-		].filter(Boolean).join(" · "),
-		snippet: it.excerpt ? cleanRich(it.excerpt) : undefined,
-	}));
-}
-
-const SOURCE_SEARCH: Record<KnownSource, (query: string, count: number, signal?: AbortSignal) => Promise<SearchResult[]>> = {
-	hn: searchHn,
-	wikipedia: searchWikipedia,
-	stackoverflow: searchStackOverflow,
-};
-
-const SOURCE_LABEL: Record<KnownSource, string> = {
-	hn: "Hacker News API",
-	wikipedia: "Wikipedia API",
-	stackoverflow: "StackExchange API",
-};
-
 // ── Page fetching ──────────────────────────────────────────────────────
-
-async function fetchHnItem(id: string, signal?: AbortSignal): Promise<string> {
-	const item = await fetchJson<Parameters<typeof renderHnItem>[0]>(
-		`https://hn.algolia.com/api/v1/items/${id}`,
-		signal,
-	);
-	return renderHnItem(item);
-}
 
 async function fetchViaW3m(
 	url: string,
@@ -280,17 +178,17 @@ async function fetchViaJina(url: string, signal?: AbortSignal): Promise<string> 
 	return text;
 }
 
-// ── Tool wiring ───────────────────────────────────────────────────────
+// ── Tool wiring ────────────────────────────────────────────────────────
 
 export default function webSearchExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "web_search",
 		label: "Web Search",
 		description:
-			"Search the web via Exa (keyless MCP endpoint) with DuckDuckGo fallback, or via the official APIs of Hacker News, Wikipedia, and Stack Overflow. Queries mentioning those sites are routed automatically; failures mean the backend was unreachable, not that no results exist.",
-		promptSnippet: "Search the web (Exa with DuckDuckGo fallback) or dedicated HN/Wikipedia/StackExchange APIs, with automatic site detection",
+			"Search the web via Exa (keyless MCP endpoint) with DuckDuckGo fallback. Failures mean the backend was unreachable, not that no results exist.",
+		promptSnippet: "Search the web (Exa with DuckDuckGo fallback)",
 		promptGuidelines: [
-			'Use web_search for web research instead of ad-hoc curl to search engines. Pass source="hn"/"wikipedia"/"stackoverflow" for queries targeting those sites, or rely on the default auto detection.',
+			"Use web_search for web research instead of ad-hoc curl to search engines.",
 			"A web_search failure means the provider was unreachable or rate-limited — not that no results exist.",
 		],
 		parameters: SearchParams,
@@ -299,27 +197,7 @@ export default function webSearchExtension(pi: ExtensionAPI) {
 			if (!query) throw new Error("web_search: empty query");
 			const count = Math.min(Math.max(Math.trunc(params.count ?? DEFAULT_COUNT), 1), 20);
 
-			// 1. Site-targeted search: explicit source, or auto-detected. Auto detection
-			// runs both when source is omitted and when it is "auto".
-			const source = params.source && params.source !== "auto" && params.source !== "web"
-				? params.source
-				: (params.source === undefined || params.source === "auto") ? detectSource(query) : undefined;
-			if (source) {
-				try {
-					const results = await SOURCE_SEARCH[source](query, count, signal);
-					if (results.length) {
-						return {
-							content: [{ type: "text", text: formatResults(SOURCE_LABEL[source], query, results) }],
-							details: { backend: source, query, results: results.length },
-						};
-					}
-				} catch (err) {
-					if (signal?.aborted) throw err;
-					// fall through to the general web chain; note it in the output below
-				}
-			}
-
-			// 2. General web chain: Exa first, DDG fallback — each with one retry.
+			// General web chain: Exa first, DDG fallback — each with one retry.
 			const provider = params.provider ?? "auto";
 			let results: SearchResult[] | undefined;
 			let backend = "";
@@ -332,9 +210,8 @@ export default function webSearchExtension(pi: ExtensionAPI) {
 				if (results?.length) backend = "ddg";
 			}
 			if (!results?.length) {
-				const tried = source ? `${SOURCE_LABEL[source]}, then ` : "";
 				throw new Error(
-					`web_search: all providers failed for "${query}" (tried ${tried}${provider === "auto" ? "exa, ddg" : provider}) — network/rate limit, not evidence that no results exist`,
+					`web_search: all providers failed for "${query}" (tried ${provider === "auto" ? "exa, ddg" : provider}) — network/rate limit, not evidence that no results exist`,
 				);
 			}
 			return {
@@ -348,8 +225,8 @@ export default function webSearchExtension(pi: ExtensionAPI) {
 		name: "web_fetch",
 		label: "Web Fetch",
 		description:
-			"Fetch a web page and return its content as clean text. Renders HTML via w3m; Hacker News threads via the Algolia API; Jina Reader as fallback for JS-heavy or bot-blocked pages.",
-		promptSnippet: "Fetch a URL and return the page content as clean text (w3m rendering, HN threads via API, Jina Reader fallback)",
+			"Fetch a web page and return its content as clean text. Renders HTML via w3m; Jina Reader as fallback for JS-heavy or bot-blocked pages.",
+		promptSnippet: "Fetch a URL and return the page content as clean text (w3m rendering, Jina Reader fallback)",
 		promptGuidelines: [
 			"Use web_fetch to read the contents of a URL; a failure means the page could not be fetched or rendered, not that the page has no content.",
 		],
@@ -358,12 +235,6 @@ export default function webSearchExtension(pi: ExtensionAPI) {
 			const url = params.url.trim();
 			if (!/^https?:\/\//i.test(url)) throw new Error(`web_fetch: only http(s) URLs are supported, got: ${url}`);
 			const maxChars = Math.min(Math.max(Math.trunc(params.maxChars ?? DEFAULT_MAX_CHARS), 1_000), 100_000);
-
-			const hnId = hnItemId(url);
-			if (hnId) {
-				const text = await fetchHnItem(hnId, signal);
-				return { content: [{ type: "text", text: truncateText(text, maxChars) }], details: { url, renderer: "hn-api" } };
-			}
 
 			const errors: string[] = [];
 			try {

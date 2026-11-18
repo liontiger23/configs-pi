@@ -8,18 +8,13 @@
 import assert from "node:assert/strict";
 import {
 	cleanRich,
-	cleanSourceQuery,
 	decodeDdgUrl,
 	decodeEntities,
-	detectSource,
 	exaResultsFrom,
 	formatResults,
-	hnItemId,
 	parseDdgHtml,
 	parseExaResponse,
 	parseExaResultBlock,
-	renderHnItem,
-	stripSiteOperator,
 	truncateText,
 } from "../extensions/web-search/core.ts";
 
@@ -112,65 +107,6 @@ assert.equal(cleanRich("multi\n  space\t\ttext"), "multi space text");
 	assert.equal(parseDdgHtml(page, 1).length, 1);
 	assert.equal(decodeDdgUrl("//duckduckgo.com/l/?uddg=https%3A%2F%2Fa.b%2Fc"), "https://a.b/c");
 	assert.equal(parseDdgHtml("<p>no results</p>", 5).length, 0);
-}
-
-// ── detectSource / stripSiteOperator ───────────────────────────────────
-assert.equal(detectSource("V8 TurboFan internals"), undefined);
-assert.equal(detectSource("gc escape analysis"), undefined);
-assert.equal(detectSource("hacker news thread about JITs"), "hn");
-assert.equal(detectSource("site:news.ycombinator.com sea of nodes"), "hn");
-assert.equal(detectSource("wikipedia article on SSA form"), "wikipedia");
-assert.equal(detectSource("site:en.wikipedia.org TurboFan"), "wikipedia");
-assert.equal(detectSource("stack overflow question on goroutine leaks"), "stackoverflow");
-assert.equal(detectSource("site:stackoverflow.com go escape analysis"), "stackoverflow");
-assert.equal(stripSiteOperator("site:news.ycombinator.com sea of nodes"), "sea of nodes");
-assert.equal(stripSiteOperator("site:en.wikipedia.org TurboFan"), "TurboFan");
-assert.equal(stripSiteOperator("no operator"), "no operator");
-assert.equal(cleanSourceQuery("wikipedia sea of nodes", "wikipedia"), "sea of nodes");
-assert.equal(cleanSourceQuery("hacker news thread on JITs", "hn"), "thread on JITs");
-assert.equal(cleanSourceQuery("site:stackoverflow.com go escape analysis", "stackoverflow"), "go escape analysis");
-assert.equal(cleanSourceQuery("stack overflow Python GIL", "stackoverflow"), "Python GIL");
-assert.equal(cleanSourceQuery("plain query", "wikipedia"), "plain query");
-
-// ── hnItemId ───────────────────────────────────────────────────────────
-assert.equal(hnItemId("https://news.ycombinator.com/item?id=41827391"), "41827391");
-assert.equal(hnItemId("https://news.ycombinator.com/item?id=41827391&utm=x"), "41827391");
-assert.equal(hnItemId("https://example.com/item?id=123"), undefined);
-assert.equal(hnItemId("https://news.ycombinator.com/from?site=example.com"), undefined);
-
-// ── renderHnItem ───────────────────────────────────────────────────────
-{
-	const thread = {
-		title: "Show HN: Pi",
-		url: "https://example.com/pi",
-		author: "badprinter",
-		points: 42,
-		text: "<p>A coding agent.</p>",
-		children: [
-			{ author: "alice", text: "Great <b>tool</b>!", children: [{ author: "bob", text: "Reply" }] },
-			{ author: "carol", text: "Nice" },
-			{ author: "dave" }, // no text — not counted
-		],
-	};
-	const text = renderHnItem(thread, 40);
-	assert.ok(text.startsWith("Show HN: Pi  (42 points, by badprinter)"));
-	assert.ok(text.includes("Link: https://example.com/pi"));
-	assert.ok(text.includes("A coding agent."));
-	assert.ok(text.includes("[alice] Great tool!"));
-	assert.ok(text.includes("  [bob] Reply"), "nested comment is depth-prefixed");
-	assert.ok(text.includes("[carol] Nice"));
-	assert.ok(!text.includes("more comments omitted"));
-
-	// Algolia returns null (not undefined) points/urls for dead or link-less stories
-	const dead = renderHnItem({ title: null, url: null, author: "hwc", points: null, children: [{ author: "x", text: "hi" }] }, 40);
-	assert.ok(dead.startsWith("(untitled)"), "null title → (untitled)");
-	assert.ok(!dead.includes("null"), "null points/url must not leak into output");
-	assert.ok(!dead.includes("Link:"));
-
-	// comment cap: 3 comments, cap at 2 → trailer reports the rest
-	const capped = renderHnItem(thread, 2);
-	assert.ok(capped.includes("(1 more comments omitted)"));
-	assert.ok(!capped.includes("Nice"));
 }
 
 // ── formatResults / truncateText ───────────────────────────────────────

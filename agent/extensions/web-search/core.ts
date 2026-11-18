@@ -3,16 +3,14 @@
  *
  * No imports from the pi package, so the tests can load this module via the
  * jiti loader directly (see tests/web-search.test.ts). All network access
- * lives in index.ts; everything here is parsing, detection, and formatting.
+ * lives in index.ts; everything here is parsing and formatting.
  */
-
-export type KnownSource = "hn" | "wikipedia" | "stackoverflow";
 
 export interface SearchResult {
 	title: string;
 	url: string;
 	snippet?: string;
-	/** One-line metadata (points/date/author/tags) rendered under the URL. */
+	/** One-line metadata (date/author) rendered under the URL. */
 	meta?: string;
 }
 
@@ -175,100 +173,6 @@ export function parseDdgHtml(page: string, count: number): SearchResult[] {
 	}
 	const snippets = [...page.matchAll(DDG_SNIPPET_RE)].map((s) => cleanRich(s[1]));
 	return anchors.slice(0, count).map((r, i) => ({ ...r, snippet: snippets[i] || undefined }));
-}
-
-// ── Site-targeted query detection ──────────────────────────────────────
-
-/**
- * Conservative detection of site-targeted queries. Only explicit signals
- * count (site: operator or an unambiguous site mention); when in doubt,
- * return undefined so the general web chain runs.
- */
-export function detectSource(query: string): KnownSource | undefined {
-	const q = query.toLowerCase();
-	if (/(^|\s)site:(news\.ycombinator\.com|hn\.algolia\.com)/.test(q) || /\bhacker\s*news\b/.test(q)) return "hn";
-	if (/(^|\s)site:([a-z0-9.-]*\.)?wikipedia\.org/.test(q) || /\bwikipedia\b/.test(q)) return "wikipedia";
-	if (/(^|\s)site:([a-z0-9.-]*\.)?stackoverflow\.com/.test(q) || /\bstack\s*overflow\b/.test(q)) return "stackoverflow";
-	return undefined;
-}
-
-/** Remove `site:DOMAIN` operators so site APIs don't see them as query terms. */
-export function stripSiteOperator(query: string): string {
-	return query.replace(/(^|\s)site:\S+/gi, "$1").trim();
-}
-
-/**
- * Clean a query for a site API: drop `site:` operators and the source's own
- * mention words ("wikipedia sea of nodes" → "sea of nodes"), which pollute
- * site-internal searches.
- */
-export function cleanSourceQuery(query: string, source: KnownSource): string {
-	let q = stripSiteOperator(query);
-	switch (source) {
-		case "hn":
-			q = q.replace(/\bhacker\s*news\b/gi, "");
-			break;
-		case "wikipedia":
-			q = q.replace(/\bwikipedia\b/gi, "");
-			break;
-		case "stackoverflow":
-			q = q.replace(/\bstack\s*overflow\b/gi, "").replace(/\bstackoverflow\b/gi, "");
-			break;
-	}
-	return q.replace(/\s+/g, " ").trim();
-}
-
-// ── HN item rendering (for web_fetch) ──────────────────────────────────
-
-/** Extract the story id from a news.ycombinator.com item URL, if it is one. */
-export function hnItemId(url: string): string | undefined {
-	const m = /news\.ycombinator\.com\/item\?id=(\d+)/i.exec(url);
-	return m ? m[1] : undefined;
-}
-
-interface HnComment {
-	text?: string;
-	author?: string;
-	children?: HnComment[];
-}
-
-/**
- * Flatten an hn.algolia.com /items/{id} thread (nested comments) into
- * readable text: story header, then comments depth-prefixed.
- */
-export function renderHnItem(
-	item: { title?: string; url?: string | null; author?: string; points?: number; text?: string; children?: HnComment[] },
-	maxComments = 40,
-): string {
-	const lines: string[] = [];
-	const meta: string[] = [];
-	if (item.points != null) meta.push(`${item.points} points`);
-	if (item.author) meta.push(`by ${item.author}`);
-	lines.push(`${item.title ?? "(untitled)"}${meta.length ? `  (${meta.join(", ")})` : ""}`);
-	if (item.url) lines.push(`Link: ${item.url}`);
-	if (item.text) lines.push(cleanRich(item.text));
-
-	let shown = 0;
-	const walk = (nodes: HnComment[] | undefined, depth: number) => {
-		if (!nodes || shown >= maxComments) return;
-		for (const c of nodes) {
-			if (shown >= maxComments) return;
-			if (c.text) {
-				shown++;
-				lines.push(`${"  ".repeat(depth)}[${c.author ?? "?"}] ${cleanRich(c.text)}`);
-			}
-			walk(c.children, Math.min(depth + 1, 6));
-		}
-	};
-	const total = countComments(item.children);
-	walk(item.children, 1);
-	if (total > maxComments) lines.push(`(${total - maxComments} more comments omitted)`);
-	return lines.filter(Boolean).join("\n");
-}
-
-function countComments(nodes: HnComment[] | undefined): number {
-	if (!nodes) return 0;
-	return nodes.reduce((acc, c) => acc + (c.text ? 1 : 0) + countComments(c.children), 0);
 }
 
 // ── Output formatting ──────────────────────────────────────────────────
