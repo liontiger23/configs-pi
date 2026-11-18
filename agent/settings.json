@@ -1,11 +1,13 @@
 {
-  "lastChangelogVersion": "1.3.0",
+  "lastChangelogVersion": "1.5.2",
   "theme": "catppuccin-latte/catppuccin-mocha",
   "defaultProvider": "gptplus5",
-  "defaultModel": "glm-5.3-flash",
-  "compactionThreshold": 120000,
+  "defaultModel": "deepseek-v4.1-flash",
+  "compactionThreshold": 100000,
   "packages": [],
-  "defaultTools": ["+codemode"],
+  "defaultTools": [
+    "+codemode"
+  ],
   "defaultThinkingLevel": "high",
   "hideThinkingBlock": false,
   "fullscreenCopyOnSelect": false,
