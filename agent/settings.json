@@ -11,5 +11,12 @@
   "defaultThinkingLevel": "high",
   "hideThinkingBlock": false,
   "fullscreenCopyOnSelect": false,
-  "routerai": {}
+  "routerai": {},
+  "httpIdleTimeoutMs": 30000,
+  "retry": {
+    "enabled": true,
+    "maxRetries": 5,
+    "baseDelayMs": 5000,
+    "maxAgentDelayMs": 120000
+  }
 }
