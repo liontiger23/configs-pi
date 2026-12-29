@@ -37,8 +37,21 @@ Skills and extensions are mostly created and edited by the agent — keep this s
 - [catppuccin-macchiato](agent/themes/catppuccin-macchiato.json) — Catppuccin Macchiato (dark) theme
 - [catppuccin-mocha](agent/themes/catppuccin-mocha.json) — Catppuccin Mocha (dark) theme
 
+### Scripts (`agent/bin/`)
+
+Pi puts `agent/bin/` first on `PATH` in every bash call and `bootstrap` symlinks `~/.pi` to the clone, so these need no install step.
+
+- [md2pdf](agent/bin/md2pdf) — GitHub-flavoured Markdown → PDF (pandoc + WeasyPrint): GFM tables, task lists and footnotes, GitHub alerts, TOC, syntax highlighting, Mermaid fences, wide tables shrunk to fit
+- [pi-run](agent/bin/pi-run) — start a command as a detached job with a persistent log, print its handle (`started NAME pid=… log=…`) and return immediately
+- [pi-wait](agent/bin/pi-wait) — block until the job exits, a log line matches `-m`, a failure pattern matches `-f` (exit 3), or output goes quiet (`-q`, exit 4); `--max` stops waiting without killing the job (exit 5); prints a heartbeat line every `--every` seconds while waiting
+- [pi-logs](agent/bin/pi-logs) — list this session's jobs (`--all` for every session, `--paths` for logs only), or show one job's details
+- [pi_lib.py](agent/bin/pi_lib.py) — shared job index, log reader, and tail helpers for the `pi-*` scripts
+
+Long builds and test suites otherwise get driven by `sleep N; tail log` polling, which burns minutes of wall clock with nothing visible, or by a `timeout` that kills work which was about to finish. `pi-wait` returns the moment something happens, never kills, and leaves a log that later commands can `grep` instead of re-running the build.
+
 ## Notes
 
-- Runtime files (`agent/sessions/`, `agent/auth.json`, `agent/models-store.json`, `agent/trust.json`, `agent/npm/`) live inside the repository but are gitignored, see `.gitignore`
+- Runtime files (`agent/sessions/`, `agent/logs/`, `agent/auth.json`, `agent/models-store.json`, `agent/trust.json`, `agent/npm/`) live inside the repository but are gitignored, see `.gitignore`
+- `agent/bin/fd` is a local binary and is gitignored; everything else in `agent/bin/` is committed
 - `agent/auth.json` contains API keys and OAuth tokens — never commit it
 - Extension tests live in `agent/tests/` and run against the real extension files via the jiti loader bundled with pi: `node --import ~/.local/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/jiti/lib/jiti-register.mjs agent/tests/<name>.test.ts`

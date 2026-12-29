@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""pi-wait - block until a job ends, matches, fails, or goes quiet.
+
+Usage:
+  pi-wait [NAME|PATH|-] [-m RE] [-f RE] [-q SEC] [--max SEC] [--tail N] [--every SEC]
+
+Returns as soon as the FIRST of these happens:
+
+  job finished            the process exited or wrote its exit code
+  -m/--match RE           a new log line matches RE
+  -f/--fail RE            a new log line matches RE  (reported separately, exit 3)
+  -q/--quiet SEC          no new output for SEC seconds (stalled / waiting on stdin)
+
+--max SEC stops *waiting* (exit 5) and leaves the job running. Nothing here ever
+kills the job. While waiting, a one-line progress heartbeat is printed every
+--every seconds (default 10, 0 disables), so the UI shows the job is alive.
+
+NAME is a job started by pi-run (default: the newest job); PATH is a plain log
+file; the log is scanned from the beginning first, so a wait started after the
+match already happened returns immediately.
+
+Exit codes: 0 matched or finished with rc=0, 1 finished non-zero, 3 --fail
+matched, 4 quiet, 5 --max reached, 2 usage or unknown job.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+import time
+
+import pi_lib
+
+USAGE = (
+    "usage: pi-wait [NAME|PATH|-] [-m RE] [-f RE] [-q SEC] [--max SEC] "
+    "[--tail N] [--every SEC]"
+)
+
+
+class Options:
+    def __init__(self) -> None:
+        self.name = "-"
+        self.match: str | None = None
+        self.fail: str | None = None
+        self.quiet: float | None = None
+        self.max: float | None = None
+        self.tail = 20
+        self.every = 10.0
+
+
+def parse_args(argv: list[str]) -> Options | None:
+    opts = Options()
+    index = 0
+    while index < len(argv):
+        arg = argv[index]
+        if arg in ("-h", "--help"):
+            return None
+        if arg in ("-m", "--match", "-f", "--fail"):
+            if index + 1 >= len(argv):
+                return None
+            value = argv[index + 1]
+            if arg in ("-m", "--match"):
+                opts.match = value
+            else:
+                opts.fail = value
+            index += 2
+            continue
+        if arg in ("-q", "--quiet", "--max", "--tail", "--every"):
+            if index + 1 >= len(argv):
+                return None
+            try:
+                value = float(argv[index + 1])
+            except ValueError:
+                return None
+            if arg in ("-q", "--quiet"):
+                opts.quiet = value
+            elif arg == "--max":
+                opts.max = value
+            elif arg == "--tail":
+                opts.tail = int(value)
+            else:
+                opts.every = value
+            index += 2
+            continue
+        if arg.startswith("-") and arg != "-":
+            return None
+        opts.name = arg
+        index += 1
+    return opts
+
+
+def first_match(pattern: re.Pattern, log_path: str) -> str | None:
+    """Scan the whole log once, so an already-satisfied condition returns at once."""
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if pattern.search(pi_lib.strip_ansi(line)):
+                    return line.rstrip()
+    except FileNotFoundError:
+        return None
+    return None
+
+
+def summary(fmt: str, name: str, elapsed: float, **fields) -> str:
+    return fmt.format(name=name, elapsed=pi_lib.fmt_duration(elapsed), **fields)
+
+
+def main(argv: list[str]) -> int:
+    opts = parse_args(argv)
+    if opts is None:
+        print(USAGE, file=sys.stderr)
+        return 2
+
+    job = pi_lib.find_job(opts.name)
+    if job is None:
+        print(f"pi-wait: unknown job {opts.name!r}", file=sys.stderr)
+        print(USAGE, file=sys.stderr)
+        return 2
+
+    log_path = job["log"]
+    name = job["name"]
+    match_re = re.compile(opts.match) if opts.match else None
+    fail_re = re.compile(opts.fail) if opts.fail else None
+
+    started = time.monotonic()
+    deadline = started + opts.max if opts.max else None
+    quiet_deadline = started + opts.quiet if opts.quiet else None
+    last_change = time.monotonic()
+    last_progress = started
+    last_size = 0
+
+    def status_line() -> str:
+        try:
+            last_size_now = os.path.getsize(log_path)
+        except OSError:
+            last_size_now = 0
+        tail = pi_lib.last_line(log_path)
+        stamp = pi_lib.fmt_duration(time.monotonic() - started)
+        size = pi_lib.fmt_size(last_size_now)
+        if tail:
+            return f"[{name}] {stamp} · {size} · last: {tail[:160]}"
+        return f"[{name}] {stamp} · {size} · (no output yet)"
+
+    # Already-satisfied conditions return immediately.
+    already_failed = first_match(fail_re, log_path) if fail_re else None
+    already_matched = first_match(match_re, log_path) if match_re else None
+
+    reader = pi_lib.LogReader(log_path)
+    if not already_failed and not already_matched:
+        # Skip the pre-existing content: it was scanned above.
+        reader.offset = os.path.getsize(log_path) if os.path.exists(log_path) else 0
+
+    def scan_new() -> tuple[str | None, str | None]:
+        failed = None
+        matched = None
+        for line in reader.poll():
+            if fail_re and fail_re.search(line):
+                failed = line
+                break
+            if match_re and match_re.search(line):
+                matched = line
+                break
+        return failed, matched
+
+    failed = already_failed
+    matched = already_matched
+    outcome = None
+    rc: int | None = None
+    died_at: float | None = None
+
+    if failed:
+        outcome = "fail"
+    elif matched:
+        outcome = "match"
+
+    while outcome is None:
+        new_failed, new_matched = scan_new()
+        if new_failed:
+            failed, outcome = new_failed, "fail"
+            break
+        if new_matched:
+            matched, outcome = new_matched, "match"
+            break
+        rc = pi_lib.read_rc(log_path)
+        alive = pi_lib.pid_alive(job.get("pid"))
+        dead = bool(job.get("pid")) and not alive
+        if dead and rc is None:
+            # The wrapper writes the exit code just after the command exits;
+            # give it a moment before concluding the code is unknown (killed).
+            now = time.monotonic()
+            if died_at is None:
+                died_at = now
+            if now - died_at < 0.5:
+                time.sleep(pi_lib.POLL_INTERVAL)
+                continue
+        if rc is not None or dead:
+            # Give a finishing writer one last chance to flush a partial line.
+            for line in reader.flush_pending():
+                if fail_re and fail_re.search(line):
+                    failed, outcome = line, "fail"
+                elif match_re and match_re.search(line):
+                    matched, outcome = line, "match"
+            if outcome is None:
+                outcome = "finished"
+            break
+        now = time.monotonic()
+        try:
+            size = os.path.getsize(log_path)
+        except OSError:
+            size = 0
+        if size != last_size:
+            last_size = size
+            last_change = now
+        if quiet_deadline and now - last_change >= opts.quiet:
+            outcome = "quiet"
+            break
+        if deadline and now >= deadline:
+            outcome = "max"
+            break
+        if opts.every > 0 and now - last_progress >= opts.every:
+            print(status_line(), flush=True)
+            last_progress = now
+        time.sleep(pi_lib.POLL_INTERVAL)
+
+    elapsed = time.monotonic() - started
+    rc = pi_lib.read_rc(log_path) if rc is None else rc
+    alive = pi_lib.pid_alive(job.get("pid"))
+    if alive:
+        state = "still running"
+    elif rc is not None:
+        state = "finished"
+    elif job.get("pid"):
+        state = "process gone, no exit code"
+    else:
+        state = "log watched"
+
+
+    if outcome == "fail":
+        print(
+            summary(
+                "[{name}] FAL matched /{pattern}/ after {elapsed} · {state}"
+                " · log={log}",
+                name,
+                elapsed,
+                pattern=opts.fail,
+                state=state,
+                log=log_path,
+            ),
+            flush=True,
+        )
+    elif outcome == "match":
+        print(
+            summary(
+                "[{name}] matched /{pattern}/ after {elapsed} · {state}"
+                " · log={log}",
+                name,
+                elapsed,
+                pattern=opts.match,
+                state=state,
+                log=log_path,
+            ),
+            flush=True,
+        )
+    elif outcome == "quiet":
+        print(
+            summary(
+                "[{name}] no output for {quiet}s (waited {elapsed}) · {state}"
+                " · possibly stalled or waiting on stdin · log={log}",
+                name,
+                elapsed,
+                quiet=int(opts.quiet or 0),
+                state=state,
+                log=log_path,
+            ),
+            flush=True,
+        )
+    elif outcome == "max":
+        print(
+            summary(
+                "[{name}] still running after {elapsed} (--max {max}s) · log={log}",
+                name,
+                elapsed,
+                max=int(opts.max or 0),
+                log=log_path,
+            ),
+            flush=True,
+        )
+    else:
+        rc_text = "?" if rc is None else str(rc)
+        print(
+            summary(
+                "[{name}] finished rc={rc} after {elapsed} · log={log}",
+                name,
+                elapsed,
+                rc=rc_text,
+                log=log_path,
+            ),
+            flush=True,
+        )
+
+    tail = pi_lib.tail_lines(log_path, opts.tail)
+    if tail:
+        print(f"--- last {len(tail)} line(s) ---", flush=True)
+        print("\n".join(tail), flush=True)
+
+    if outcome == "fail":
+        return 3
+    if outcome == "quiet":
+        return 4
+    if outcome == "max":
+        return 5
+    if outcome == "match":
+        return 0
+    return 0 if rc == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

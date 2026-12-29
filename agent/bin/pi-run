@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""pi-run - start a command as a detached job with a persistent log.
+
+Usage:
+  pi-run [NAME] -- COMMAND...
+
+The command runs in a new session (survives the bash tool call that started
+it), its combined stdout/stderr go to <log dir>/NAME.log, and its exit code is
+recorded in NAME.log.rc when it finishes. NAME defaults to j1, j2, … per
+session. The command is spawned by bash, runs detached, and reads from
+/dev/null so it can never hang waiting for stdin.
+
+Prints one line:  started NAME pid=PID log=PATH
+and returns immediately. Wait for it with `pi-wait NAME`, inspect the log with
+any command (`grep`, `tail`, `rg`), list jobs with `pi-logs`.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import time
+
+import pi_lib
+
+USAGE = "usage: pi-run [NAME] -- COMMAND..."
+
+RECORD_RC = """
+__pi_rc=$?
+printf '%s\\n' "$__pi_rc" > "$PI_RC_TMP" && mv -f "$PI_RC_TMP" "$PI_RC_PATH"
+"""
+
+
+def parse_args(argv: list[str]) -> tuple[str | None, list[str]] | None:
+    if not argv:
+        return None
+    name: str | None = None
+    if "--" in argv:
+        split = argv.index("--")
+        head, command = argv[:split], argv[split + 1 :]
+        if len(head) > 1:
+            return None
+        name = head[0] if head else None
+    else:
+        # No separator: the whole line is the command, unless the first word
+        # is not a runnable command and a later "--" shape was intended.
+        command = argv
+    if not command:
+        return None
+    return name, command
+
+
+def main(argv: list[str]) -> int:
+    parsed = parse_args(argv)
+    if parsed is None:
+        print(USAGE, file=sys.stderr)
+        return 2
+    name, command = parsed
+    directory = pi_lib.log_dir()
+    name = pi_lib.sanitize(name) if name else pi_lib.next_name(directory)
+    log_path = os.path.join(directory, name + ".log")
+    rc_path = pi_lib.rc_path(log_path)
+    rc_tmp = rc_path + ".tmp"
+
+    for stale in (rc_path, rc_tmp):
+        try:
+            os.unlink(stale)
+        except FileNotFoundError:
+            pass
+
+    script = " ".join(command)
+    # The command runs in a subshell so an explicit `exit` in it cannot skip
+    # the exit-code write that follows.
+    shell_command = "(\n" + "\n".join(command) + "\n)\n" + RECORD_RC
+
+    env = dict(os.environ)
+    env["PI_RC_PATH"] = rc_path
+    env["PI_RC_TMP"] = rc_tmp
+
+    with open(log_path, "wb") as log:
+        process = subprocess.Popen(
+            ["/bin/bash", "-c", shell_command],
+            cwd=os.getcwd(),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            close_fds=True,
+        )
+
+    pi_lib.append_index(
+        {
+            "name": name,
+            "pid": process.pid,
+            "started": time.time(),
+            "log": log_path,
+            "command": script,
+        },
+        directory,
+    )
+    print(f"started {name} pid={process.pid} log={log_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

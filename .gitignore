@@ -5,3 +5,5 @@ agent/models-store.json
 agent/trust.json
 agent/routerai-endpoints.json
 *~
+agent/bin/fd
+agent/logs/
