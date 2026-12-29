@@ -22,6 +22,7 @@ pi-logs [--all] [--paths] [NAME]                                   inspect
 - **Never set the bash `timeout` argument for this.** A `timeout` kills work that was about to finish; `pi-wait --max` stops waiting and leaves the job running (exit 5), and `pi-logs` still shows it later.
 - **Do not pipe a long producer into `head`/`tail`/`grep`.** Its output is lost to that pipe and you will re-run the whole build to see the rest. Redirect to the job log and filter the log afterwards — filtering a finished log is free.
 - **`-f` is the point of the whole thing.** A build that fails after 2 s should cost 2 s. Pass the pattern you would look for in a failure line.
+- **The log is not a terminal.** Tools that draw progress meters (sbt, maven, cargo, curl) fill it with cursor-redraw junk instead of lines. Tell them to stop: `sbt -batch -Dsbt.supershell=false`, `mvn -B`, `cargo --quiet`, `CI=1`, `NO_COLOR=1`, or whatever the tool's `--no-progress` is. Progress worth watching is the `pi-wait` heartbeat, not escape codes in a log.
 - **`-q` catches hangs.** A job producing no output for a while is usually blocked on stdin (pi-run gives it `/dev/null`, so prompts fail fast) or on a lock; `-q` returns as soon as the stall is detected instead of at the end of the command.
 
 Exit codes: `0` matched or finished rc=0 · `1` finished non-zero · `3` `-f` matched · `4` quiet · `5` `--max` reached · `2` usage/unknown job. So `pi-wait b -m OK && grep -c '^FAIL' "$LOG"` works as a shell conditional.

@@ -23,6 +23,7 @@ from collections import deque
 from typing import Iterator
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+LINE_BREAK = re.compile(r"[\r\n]")
 SAFE_NAME = re.compile(r"[^A-Za-z0-9_.-]+")
 POLL_INTERVAL = 0.2
 
@@ -60,6 +61,11 @@ def fmt_duration(seconds: float) -> str:
     if hours:
         return f"{hours}:{minutes:02d}:{secs:02d}"
     return f"{minutes}:{secs:02d}"
+
+
+def clip(text: str, limit: int = 160) -> str:
+    text = text.rstrip()
+    return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
 def fmt_size(size: int) -> str:
@@ -155,9 +161,10 @@ def find_job(name: str, directory: str | None = None) -> dict | None:
             "log": path,
             "command": "",
         }
-    for job in read_index(directory):
-        if job["name"] == name:
-            return job
+    matches = [job for job in read_index(directory) if job["name"] == name]
+    if matches:
+        # Re-running a name supersedes the earlier run.
+        return max(matches, key=lambda job: job["started"])
     path = os.path.join(directory, name + ".log")
     if os.path.exists(path):
         return {
@@ -236,11 +243,12 @@ class LogReader:
         except FileNotFoundError:
             return
         text = self.pending + strip_ansi(data.decode("utf-8", errors="replace"))
-        if "\n" not in text:
+        breaks = list(LINE_BREAK.finditer(text))
+        if not breaks:
             self.pending = text
             return
-        complete, self.pending = text.rsplit("\n", 1)
-        for line in complete.splitlines():
+        complete, self.pending = text[: breaks[-1].start()], text[breaks[-1].end() :]
+        for line in LINE_BREAK.split(complete):
             line = line.rstrip()
             self.recent.append(line)
             yield line
