@@ -86,6 +86,12 @@ def parse_args(argv: list[str]) -> Options | None:
             continue
         if arg.startswith("-") and arg != "-":
             return None
+        if opts.name != "-":
+            print(
+                f"pi-wait: unexpected argument {arg!r} (one job name at most)",
+                file=sys.stderr,
+            )
+            return None
         opts.name = arg
         index += 1
     return opts
@@ -303,7 +309,7 @@ def main(argv: list[str]) -> int:
     tail = pi_lib.tail_lines(log_path, opts.tail)
     if tail:
         print(f"--- last {len(tail)} line(s) ---", flush=True)
-        print("\n".join(tail), flush=True)
+        print("\n".join(pi_lib.clip(line, 220) for line in tail), flush=True)
 
     if outcome == "fail":
         return 3

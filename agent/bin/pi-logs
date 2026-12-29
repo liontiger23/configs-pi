@@ -65,7 +65,7 @@ def details(job: dict) -> int:
     tail = pi_lib.tail_lines(job["log"], 5)
     if tail:
         print("--- last lines ---")
-        print("\n".join(tail))
+        print("\n".join(pi_lib.clip(line, 200) for line in tail))
     return 0
 
 
@@ -83,6 +83,9 @@ def main(argv: list[str]) -> int:
             paths_only = True
         elif arg.startswith("-") and arg != "-":
             print(USAGE, file=sys.stderr)
+            return 2
+        elif name is not None:
+            print(f"pi-logs: unexpected argument {arg!r} (one job name at most)", file=sys.stderr)
             return 2
         else:
             name = arg
@@ -117,6 +120,11 @@ def main(argv: list[str]) -> int:
     def sort_key(item: tuple[str | None, dict]) -> float:
         return item[1]["started"]
 
+    jobs.sort(key=sort_key, reverse=True)
+    newest: dict[tuple[str | None, str], dict] = {}
+    for session, job in jobs:
+        newest.setdefault((session, job["name"]), job)
+    jobs = [(session, job) for (session, _), job in newest.items()]
     jobs.sort(key=sort_key, reverse=True)
     for session, job in jobs:
         if paths_only:
