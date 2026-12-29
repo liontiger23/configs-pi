@@ -1,6 +1,6 @@
 ---
 name: long-jobs
-description: Run and supervise commands that take a while (builds, test suites, native-image, ssh/podman runs, log-generating jobs) with pi-run/pi-wait/pi-logs: detached jobs, full persistent logs, return on exit or on a log match, early failure detection, stall detection, and detection of a process that is only repainting its log (waiting for input that will never come). Use instead of sleep-polling, tail loops, or a killing `timeout` whenever a command may take more than ~30 seconds or produces a lot of output.
+description: Run and supervise commands that take a while (builds, test suites, native-image, ssh/podman runs, log-generating jobs) with pi-run/pi-wait/pi-logs — detached jobs, full persistent logs, return on exit or on a log match, early failure detection, stall detection, and detection of a process that is only repainting its log (waiting for input that will never come). Use instead of sleep-polling, tail loops, or a killing `timeout` whenever a command may take more than ~30 seconds or produces a lot of output.
 ---
 
 # Long jobs
