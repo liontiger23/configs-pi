@@ -4,6 +4,12 @@
 Usage:
   pi-run [NAME] -- COMMAND...
 
+One argument after -- is a shell command line; several are the command and its
+own arguments, quoted for you. Both spellings run the same thing:
+
+  pi-run b -- sbt -batch "Test/compile"
+  pi-run b -- 'sbt -batch "Test/compile" | tail -3'
+
 The command runs in a new session (survives the bash tool call that started
 it), its combined stdout/stderr go to <log dir>/NAME.log, and its exit code is
 recorded in NAME.log.rc when it finishes. NAME defaults to j1, j2, … per
@@ -18,6 +24,7 @@ any command (`grep`, `tail`, `rg`), list jobs with `pi-logs`.
 from __future__ import annotations
 
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -71,9 +78,15 @@ def main(argv: list[str]) -> int:
             pass
 
     script = " ".join(command)
+    # One argument is a shell command line, several are argv: `-- sbt -batch x`
+    # must run sbt with its arguments, not three separate commands.
+    if len(command) == 1:
+        command_line = command[0]
+    else:
+        command_line = " ".join(shlex.quote(part) for part in command)
     # The command runs in a subshell so an explicit `exit` in it cannot skip
     # the exit-code write that follows.
-    shell_command = "(\n" + "\n".join(command) + "\n)\n" + RECORD_RC
+    shell_command = "(\n" + command_line + "\n)\n" + RECORD_RC
 
     env = dict(os.environ)
     env["PI_RC_PATH"] = rc_path
