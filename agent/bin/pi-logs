@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""pi-logs - list the jobs pi-run started in this session.
+
+Usage:
+  pi-logs                  table of jobs: name, state, age, rc, size, last line
+  pi-logs --all            every session under ~/.pi/agent/logs
+  pi-logs NAME             details for one job (path, command, last lines)
+  pi-logs --paths          LOGPATH per job, one per line (for piping)
+
+State is derived from the exit-code file and the recorded pid: done (rc known),
+running (pid alive), unknown (pid gone without writing an exit code, for
+example after a kill).
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+
+import pi_lib
+
+USAGE = "usage: pi-logs [--all] [--paths] [NAME]"
+
+
+def row(job: dict, session: str | None = None) -> str:
+    state, rc = pi_lib.job_state(job)
+    age = pi_lib.fmt_duration(time.time() - job["started"]) if job["started"] else "?"
+    try:
+        size = pi_lib.fmt_size(os.path.getsize(job["log"]))
+    except OSError:
+        size = "?"
+    tail = pi_lib.last_line(job["log"])[:70]
+    rc_text = "-" if rc is None else str(rc)
+    fields = [
+        job["name"],
+        state,
+        age,
+        f"rc={rc_text}",
+        size,
+        tail,
+    ]
+    if session is not None:
+        fields.insert(0, session)
+    return "  ".join(fields)
+
+
+def details(job: dict) -> int:
+    state, rc = pi_lib.job_state(job)
+    started = (
+        time.strftime("%H:%M:%S", time.localtime(job["started"]))
+        if job["started"]
+        else "?"
+    )
+    if not os.path.exists(job["log"]):
+        print(f"pi-logs: no log file for {job['name']!r} at {job['log']}", file=sys.stderr)
+    print(f"name    {job['name']}")
+    print(f"state   {state}" + (f" (rc={rc})" if rc is not None else ""))
+    print(f"pid     {job['pid'] or '-'}")
+    print(f"started {started}")
+    print(f"log     {job['log']}")
+    if job.get("command"):
+        print(f"command {job['command']}")
+    tail = pi_lib.tail_lines(job["log"], 5)
+    if tail:
+        print("--- last lines ---")
+        print("\n".join(tail))
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    show_all = False
+    paths_only = False
+    name: str | None = None
+    for arg in argv:
+        if arg in ("-h", "--help"):
+            print(USAGE)
+            return 0
+        if arg == "--all":
+            show_all = True
+        elif arg == "--paths":
+            paths_only = True
+        elif arg.startswith("-") and arg != "-":
+            print(USAGE, file=sys.stderr)
+            return 2
+        else:
+            name = arg
+
+    if name is not None:
+        job = pi_lib.find_job(name)
+        if job is None:
+            print(f"pi-logs: unknown job {name!r}", file=sys.stderr)
+            return 2
+        return details(job)
+
+    jobs: list[tuple[str | None, dict]] = []
+    if show_all:
+        root = os.path.dirname(pi_lib.log_dir())
+        try:
+            sessions = sorted(os.listdir(root))
+        except FileNotFoundError:
+            sessions = []
+        for session in sessions:
+            directory = os.path.join(root, session)
+            if not os.path.isdir(directory):
+                continue
+            for job in pi_lib.read_index(directory):
+                jobs.append((session, job))
+    else:
+        jobs = [(None, job) for job in pi_lib.read_index()]
+
+    if not jobs:
+        print("no jobs", file=sys.stderr)
+        return 1
+
+    def sort_key(item: tuple[str | None, dict]) -> float:
+        return item[1]["started"]
+
+    jobs.sort(key=sort_key, reverse=True)
+    for session, job in jobs:
+        if paths_only:
+            print(job["log"])
+        else:
+            print(row(job, session[:8] if session else None))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

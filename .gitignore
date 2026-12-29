@@ -7,3 +7,5 @@ agent/routerai-endpoints.json
 *~
 /agent/install
 /agent/bin/pi
+agent/bin/fd
+agent/logs/

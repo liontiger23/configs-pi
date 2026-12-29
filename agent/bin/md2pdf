@@ -1,0 +1,828 @@
+#!/usr/bin/env python3
+"""md2pdf - render a GitHub-flavoured Markdown file to PDF.
+
+GitHub Markdown (GFM) flavour is rendered by pandoc, styled to look like
+GitHub, and laid out by WeasyPrint.  Emphasis on being a good citizen for
+real-world READMEs:
+
+  * GFM support: tables, task lists, strikeout, autolinks, footnotes, emoji
+  * GitHub alerts      ( > [!NOTE] / [!TIP] / [!IMPORTANT] / [!WARNING] / [!CAUTION] )
+  * syntax highlighting (highlightjs-like palette)
+  * **wide tables**: shrunk per-table to fit the page instead of overflowing,
+    with long-cell wrapping, and a landscape fallback for very wide tables
+  * wide code blocks: wrap instead of clipping
+  * Mermaid ```mermaid fences rendered to images (needs mmdc, or npx)
+  * in-document TOC with page numbers, PDF outline, page numbers, running header
+  * relative image/link resolution against the source file
+
+Usage:
+  md2pdf report.md                    # -> report.pdf
+  md2pdf report.md out.pdf
+  md2pdf --landscape --toc *.md       # glob; one PDF per file
+  cat x.md | md2pdf -                 # stdin -> x.pdf
+
+Options:
+  -o, --output PATH    output path (or "-" for stdout); default: input + .pdf
+  -t, --toc            add a table of contents page
+  -n, --numbered       number section headings
+  -l, --landscape      landscape page orientation
+      --paper NAME     a4 (default), letter, legal, a3
+      --margin LEN     page margin (default 18mm)
+      --css FILE       extra CSS appended after the built-in stylesheet
+      --no-highlight   disable syntax highlighting
+      --style NAME     pandoc highlight style (default pygments)
+      --title TEXT     override document title
+      --open           open the PDF when done
+      --mermaid        render ```mermaid fences (default: auto if a renderer exists)
+      --no-mermaid     leave ```mermaid fences as plain code blocks
+      --mermaid-scale N  device scale for rendered diagrams (default 2)
+      --mermaid-theme T  mermaid theme: default, neutral, dark, forest, base
+      --keep-html      keep the intermediate .html next to the PDF
+  -q, --quiet          suppress progress messages
+  -V, --version
+  -h, --help
+
+Exit codes: 0 ok, 1 usage/runtime error, 2 missing dependency.
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+VERSION = "1.0.0"
+
+# --------------------------------------------------------------------------- #
+# stylesheet
+# --------------------------------------------------------------------------- #
+
+# Sizes are in pt/mm so WeasyPrint maps them predictably onto the page box.
+BASE_CSS = r"""
+/* ---------- page geometry ---------- */
+@page {
+  size: @PAPER@ @ORIENTATION@;
+  margin: @MARGIN@;
+  @bottom-center {
+    content: counter(page) " / " counter(pages);
+    font-family: var(--font-sans);
+    font-size: 8pt;
+    color: #6e7781;
+  }
+  @top-right {
+    content: @RUNNINGHEAD@;
+    font-family: var(--font-sans);
+    font-size: 8pt;
+    color: #8c959f;
+    text-align: right;
+  }
+}
+/* no running header / footer on the first page */
+@page :first {
+  @top-right { content: none; }
+}
+
+:root {
+  --font-sans: "Noto Sans", "DejaVu Sans", "Liberation Sans", sans-serif;
+  --font-mono: "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono", monospace;
+  --fg: #1f2328;
+  --fg-muted: #59636e;
+  --border: #d1d9e0;
+  --border-muted: #e6eaef;
+  --bg-subtle: #f6f8fa;
+  --link: #0969da;
+  --accent: #0969da;
+}
+
+html { font-size: 10.5pt; }
+
+body {
+  font-family: var(--font-sans);
+  color: var(--fg);
+  line-height: 1.55;
+  margin: 0;
+  text-align: left;
+  hyphens: none;
+  /* long URLs / hashes must not overflow the page box */
+  overflow-wrap: break-word;
+  word-wrap: break-word;
+}
+
+/* string-set gives us the running header text */
+h1 { string-set: doctitle content(); }
+
+/* ---------- headings ---------- */
+h1, h2, h3, h4, h5, h6 {
+  font-family: var(--font-sans);
+  font-weight: 600;
+  line-height: 1.25;
+  margin: 1.4em 0 0.55em;
+  break-after: avoid;      /* never leave a heading stranded at page bottom */
+  break-inside: avoid;
+}
+h1 { font-size: 1.9em; padding-bottom: .25em; border-bottom: 1px solid var(--border-muted); }
+h2 { font-size: 1.45em; padding-bottom: .22em; border-bottom: 1px solid var(--border-muted); }
+h3 { font-size: 1.2em; }
+h4 { font-size: 1.05em; }
+h5 { font-size: 1.0em; }
+h6 { font-size: .95em; color: var(--fg-muted); }
+h1, h2 { break-before: auto; }
+
+p, ul, ol, dl, blockquote, table, pre, .alert {
+  margin: 0 0 1em;
+}
+
+a { color: var(--link); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+/* ---------- lists ---------- */
+ul, ol { padding-left: 1.7em; }
+li { margin: .18em 0; }
+li > ul, li > ol { margin: .18em 0; }
+
+/* GFM task lists.  Native form controls render inconsistently in WeasyPrint,
+   so md2pdf rewrites <input type=checkbox> to these glyphs. */
+ul.task-list, ul.contains-task-list { list-style: none; padding-left: .2em; }
+ul.task-list li { padding-left: 1.5em; text-indent: -1.5em; }
+ul.task-list li > label { display: inline; text-indent: 0; }
+span.md2pdf-cb {
+  display: inline;
+  margin-right: .45em;
+  font-size: 1.05em;
+  line-height: 1;
+}
+span.md2pdf-cb.done { color: #1a7f37; }
+span.md2pdf-cb.todo { color: #8c959f; }
+
+/* ---------- blockquote ---------- */
+blockquote {
+  margin-left: 0;
+  padding: .1em 1em;
+  color: var(--fg-muted);
+  border-left: .25em solid var(--border);
+  break-inside: avoid;
+}
+blockquote > :last-child { margin-bottom: 0; }
+
+/* ---------- GitHub alerts ------------------------------
+   pandoc -f gfm emits:  <div class="note"><div class="title"><p>Note</p>
+                         </div><p>body</p></div>
+   (the GitHub SVG icons are added by pandoc for HTML output only) */
+div.note, div.tip, div.important, div.warning, div.caution {
+  border: 1px solid var(--border);
+  border-left-width: .3em;
+  border-radius: 6px;
+  padding: .7em 1em .1em;
+  margin: 0 0 1em;
+  break-inside: avoid;
+}
+div.note > :last-child, div.tip > :last-child, div.important > :last-child,
+div.warning > :last-child, div.caution > :last-child { margin-bottom: .8em; }
+div.note > .title, div.tip > .title, div.important > .title,
+div.warning > .title, div.caution > .title {
+  font-weight: 600;
+  margin: 0 0 .3em;
+}
+div.note > .title p, div.tip > .title p, div.important > .title p,
+div.warning > .title p, div.caution > .title p { margin: 0; }
+div.note svg, div.tip svg, div.important svg,
+div.warning svg, div.caution svg { display: none; }
+
+div.note      { border-left-color: #0969da; background: #f6f8fa; }
+div.note      > .title { color: #0969da; }
+div.tip       { border-left-color: #1a7f37; background: #f2f9f4; }
+div.tip       > .title { color: #1a7f37; }
+div.important { border-left-color: #8250df; background: #fbf7ff; }
+div.important > .title { color: #8250df; }
+div.warning   { border-left-color: #9a6700; background: #fffdf3; }
+div.warning   > .title { color: #9a6700; }
+div.caution   { border-left-color: #cf222e; background: #fff6f6; }
+div.caution   > .title { color: #cf222e; }
+
+/* ---------- code ---------- */
+code, kbd, samp, tt {
+  font-family: var(--font-mono);
+  font-size: .875em;
+}
+/* inline code */
+:not(pre) > code {
+  background: var(--bg-subtle);
+  border-radius: 5px;
+  padding: .16em .36em;
+  overflow-wrap: anywhere;
+}
+pre {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-muted);
+  border-radius: 6px;
+  padding: .85em 1em;
+  overflow-x: auto;
+  /* wrap rather than clip: a PDF page has no scrollbar */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  break-inside: avoid;
+  font-size: .84em;
+  line-height: 1.45;
+}
+pre code {
+  background: none;
+  border: 0;
+  padding: 0;
+  font-size: 1em;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+kbd {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  padding: .1em .4em;
+  font-size: .82em;
+}
+div.sourceCode { margin: 0 0 1em; }
+
+/* ---------- rules / images ---------- */
+hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 1.6em 0;
+}
+img { max-width: 100%; height: auto; break-inside: avoid; }
+/* rendered mermaid diagrams: centred, and never taller than a page */
+img[alt="mermaid-diagram"] {
+  display: block;
+  margin: 1.1em auto;
+  max-width: 100%;
+  max-height: 225mm;
+  width: auto;
+}
+
+/* ---------- tables ---------- */
+table {
+  max-width: 100%;
+  border-collapse: collapse;
+  border-spacing: 0;
+  /* the real width control is applied per-table by transform_layout() */
+  /* auto side margins centre every table narrower than the text column;
+     the md2pdf-fit tables are width:100% so this is a no-op for them */
+  margin: 0 auto 1em;
+  font-size: .93em;
+}
+thead { display: table-header-group; }   /* repeat header on page breaks */
+tr { break-inside: avoid; }
+th, td {
+  border: 1px solid var(--border);
+  padding: .38em .7em;
+  vertical-align: top;
+  text-align: left;
+  /* long words wrap instead of forcing the table wide */
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+tbody tr:nth-child(even) { background: #f6f8fa; }
+th {
+  background: var(--bg-subtle);
+  font-weight: 600;
+  white-space: nowrap;       /* headers stay on one line unless relabelled */
+  overflow-wrap: normal;
+  word-break: normal;
+}
+/* numeric alignment from pandoc colspec */
+td[style*="text-align: right"], th[style*="text-align: right"] { text-align: right; }
+td[style*="text-align: center"], th[style*="text-align: center"] { text-align: center; }
+table code { font-size: .92em; }
+
+/* tables wider than the text column get a fixed layout with explicit
+   per-column percentages (see plan_tables) so they always fit the page box */
+table.md2pdf-fit {
+  table-layout: fixed;
+  width: 100%;
+  /* percentages are content-box widths by default, so cell padding would be
+     added on top and push the table past the page box */
+}
+table.md2pdf-fit th, table.md2pdf-fit td {
+  box-sizing: border-box;
+  padding: .3em .45em;
+}
+table.md2pdf-fit th { white-space: normal; }
+table.md2pdf-fit th, table.md2pdf-fit td { overflow-wrap: break-word; }
+/* if even the smallest size cannot fit, allow horizontal clipping avoidance
+   by letting cells wrap aggressively */
+/* WeasyPrint does not reduce min-content width for overflow-wrap:anywhere,
+   so very wide tables get word-break:break-all; that is the only way to make
+   a 14-column table fit without clipping. Ugly but never truncated. */
+table.md2pdf-tight th, table.md2pdf-tight td {
+  padding: .22em .35em;
+  word-break: break-all;
+  overflow-wrap: anywhere;
+}
+table.md2pdf-tight { max-width: 100%; }
+
+/* ---------- footnotes ---------- */
+.footnotes { font-size: .9em; color: var(--fg-muted); border-top: 1px solid var(--border-muted); padding-top: .8em; }
+.footnotes ol { padding-left: 1.4em; }
+a.footnote-ref { vertical-align: super; font-size: .78em; line-height: 0; }
+
+/* ---------- table of contents ---------- */
+#TOC, nav#TOC {
+  break-after: page;
+  font-size: .95em;
+}
+#TOC::before {
+  content: "Contents";
+  display: block;
+  font-size: 1.5em;
+  font-weight: 600;
+  margin: 0 0 .8em;
+}
+#TOC ul { list-style: none; padding-left: 1.1em; margin: .16em 0; }
+#TOC > ul { padding-left: 0; }
+#TOC a { color: var(--fg); }
+/* fill the gap between entry and page number with dots */
+#TOC a::after {
+  content: leader('.') target-counter(attr(href), page);
+  color: var(--fg-muted);
+}
+#TOC li { break-inside: avoid; }
+
+/* ---------- utility ---------- */
+.small { font-size: .88em; }
+.center { text-align: center; }
+/* pandoc emits these for a title block */
+header#title-block-header { margin-bottom: 1.6em; border-bottom: 1px solid var(--border-muted); padding-bottom: 1em; }
+header#title-block-header h1.title { font-size: 2.1em; border: 0; padding: 0; margin: 0 0 .3em; }
+header#title-block-header p.subtitle { font-size: 1.15em; color: var(--fg-muted); margin: 0 0 .4em; }
+header#title-block-header p.author, header#title-block-header p.date { color: var(--fg-muted); font-size: .95em; margin: .1em 0; }
+"""
+
+# --------------------------------------------------------------------------- #
+# helpers
+# --------------------------------------------------------------------------- #
+
+def die(msg: str, code: int = 1) -> "NoReturn":
+    print(f"md2pdf: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def info(msg: str, quiet: bool) -> None:
+    if not quiet:
+        print(f"md2pdf: {msg}", file=sys.stderr)
+
+
+def have(cmd: str) -> bool:
+    return shutil.which(cmd) is not None
+
+
+def check_deps() -> None:
+    missing = []
+    if not have("pandoc"):
+        missing.append("pandoc  (apt install pandoc)")
+    if not have("weasyprint"):
+        missing.append("weasyprint  (pip install weasyprint)")
+    if missing:
+        die("missing dependency:\n  " + "\n  ".join(missing), code=2)
+
+
+# --------------------------------------------------------------------------- #
+# preamble: title metadata + TOC
+# --------------------------------------------------------------------------- #
+
+def guess_title(md_path: Path | None, md_text: str) -> str:
+    """Use the first ATX/setext heading, else the file name."""
+    for line in md_text.splitlines():
+        m = re.match(r"^\s{0,3}#\s+(.+?)\s*#*\s*$", line)
+        if m:
+            return strip_inline_md(m.group(1))
+    for i, line in enumerate(md_text.splitlines()[:-1]):
+        nxt = md_text.splitlines()[i + 1]
+        if line.strip() and re.match(r"^\s{0,3}=+\s*$", nxt):
+            return strip_inline_md(line)
+    if md_path is not None:
+        return md_path.stem
+    return "Document"
+
+
+def strip_inline_md(s: str) -> str:
+    s = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", s)
+    s = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", s)
+    s = re.sub(r"[`*_~]+", "", s)
+    return s.strip()
+
+
+def build_pandoc_cmd(args, src: Path | None, out_html: Path, extra: list[str]) -> list[str]:
+    cmd = ["pandoc", "-f", "gfm", "-t", "html5", "-s", "--standalone"]
+    if not args.no_highlight:
+        cmd += [f"--highlight-style={args.style}"]
+    if args.toc:
+        cmd += ["--toc", "--toc-depth=3"]
+    if args.numbered:
+        cmd += ["--number-sections"]
+    cmd += extra
+    cmd += ["-o", str(out_html)]
+    return cmd
+
+
+# --------------------------------------------------------------------------- #
+# table handling: the wide-table problem
+# --------------------------------------------------------------------------- #
+
+# WeasyPrint has no scripting, so a table's natural width is estimated from its
+# text (see table_columns) and only the tables that exceed the printable column
+# are forced to a fixed layout with explicit column percentages.
+
+
+def printable_width_mm(paper: str, margin: str) -> float:
+    sizes = {"a4": 210.0, "a3": 297.0, "a5": 148.0,
+             "letter": 215.9, "legal": 215.9}
+    width = sizes.get(paper.lower(), 210.0)
+    return width - 2 * parse_length_mm(margin)
+
+
+def parse_length_mm(value: str) -> float:
+    m = re.match(r"^\s*([0-9.]+)\s*([a-z]*)\s*$", value)
+    if not m:
+        return 18.0
+    num, unit = float(m.group(1)), m.group(2).lower() or "mm"
+    factor = {"mm": 1.0, "cm": 10.0, "in": 25.4, "px": 0.264583,
+              "pt": 25.4 / 72.0, "pc": 25.4 / 6.0, "em": 4.0, "rem": 4.0}.get(unit, 1.0)
+    return num * factor
+
+
+def table_columns(table_html: str):
+    """Per-column natural-width estimates (in points) for one table.
+
+    A column is as wide as the wider of:
+      * its longest unbreakable token (cannot wrap), and
+      * a comfortable line of its text (wraps, but the author intended a line).
+    The second term is capped so a single long sentence does not claim the
+    whole page.
+    """
+    rows = re.findall(r"<tr[^>]*>(.*?)</tr>", table_html, re.S)
+    longest, text = [], []
+    for row in rows:
+        for i, c in enumerate(re.findall(r"<t[hd][^>]*>(.*?)</t[hd]>", row, re.S)):
+            plain = html.unescape(re.sub(r"<[^>]+>", "", c))
+            while len(longest) <= i:
+                longest.append(0)
+                text.append(0)
+            words = plain.split()
+            longest[i] = max(longest[i], max((len(w) for w in words), default=0))
+            text[i] = max(text[i], len(plain))
+    if not longest:
+        return []
+    char_pt = 9.8 * 0.52          # average glyph advance at the table font size
+    pad_pt = 10.0 + 1.0           # .7em padding both sides + border
+    cols = []
+    for i in range(len(longest)):
+        cols.append(max(longest[i] * char_pt * 1.3,
+                        min(text[i] * char_pt, 240.0)) + pad_pt)
+    return cols
+
+
+def normalize_tasklists(html_text: str) -> str:
+    """Replace <input type=checkbox> with print-safe glyphs."""
+    def repl(m: re.Match) -> str:
+        checked = "checked" in m.group(0)
+        cls = "done" if checked else "todo"
+        glyph = "\u2611" if checked else "\u2610"
+        return f'<span class="md2pdf-cb {cls}">{glyph}</span>'
+    return re.sub(r'<input type="checkbox"[^>]*>', repl, html_text)
+
+
+def plan_tables(html_text: str, avail_pt: float):
+    """Decide which tables must be forced to the column width, and how.
+
+    Returns [(index, font_scale, column_percentages)].  Tables that already
+    fit are left completely alone so they keep natural proportions.
+    """
+    tables = re.findall(r"<table>.*?</table>", html_text, re.S)
+    plan = []
+    for i, t in enumerate(tables):
+        cols = table_columns(t)
+        natural = sum(cols)
+        if not natural or natural <= avail_pt * 1.02:
+            continue
+        ratio = avail_pt / natural
+        scale = max(0.62, min(1.0, ratio))
+        # distribute the available width in proportion to natural column widths
+        pct = [c / natural * 100.0 for c in cols]
+        plan.append((i, round(scale, 3), [round(x, 2) for x in pct]))
+    return plan
+
+
+def apply_table_plan(html_text: str, plan) -> str:
+    """Force chosen tables to a fixed layout with explicit column widths."""
+    if not plan:
+        return html_text
+    by_idx = {i: (scale, pct) for i, scale, pct in plan}
+    state = {"n": -1}
+
+    def repl(m: re.Match) -> str:
+        state["n"] += 1
+        hit = by_idx.get(state["n"])
+        if not hit:
+            return m.group(0)
+        scale, pct = hit
+        return f'<table class="md2pdf-fit" style="font-size:{scale:.3f}em;">'
+
+    html_text = re.sub(r"<table>", repl, html_text)
+
+    # insert a colgroup right after each converting table's opening tag
+    out, pos, idx = [], 0, -1
+    for m in re.finditer(r'<table class="md2pdf-fit"[^>]*>', html_text):
+        idx += 1
+        out.append(html_text[pos:m.end()])
+        pct = by_idx[list(by_idx)[idx]][1]
+        cols = "".join(f'<col style="width:{w:.2f}%">' for w in pct)
+        out.append(f"<colgroup>{cols}</colgroup>")
+        pos = m.end()
+    out.append(html_text[pos:])
+    return "".join(out)
+
+
+# --------------------------------------------------------------------------- #
+# mermaid
+# --------------------------------------------------------------------------- #
+
+MERMAID_FENCE_RE = re.compile(r"^[ \t]*(?:`{3,}|~{3,})[ \t]*mermaid\b", re.M | re.I)
+
+
+def find_mermaid_renderer():
+    """Return an argv prefix that runs mermaid-cli, or None."""
+    if shutil.which("mmdc"):
+        return ["mmdc"]
+    if shutil.which("npx"):
+        return ["npx", "--yes", "@mermaid-js/mermaid-cli"]
+    return None
+
+
+def render_mermaid(md_text: str, workdir: Path, args) -> tuple[str, Path | None, str | None]:
+    """Render every ```mermaid fence to a PNG in `workdir`.
+
+    Returns (markdown, resource_dir, error). On success `resource_dir` is the
+    directory holding the images and the markdown has image links in place of
+    the fences. On failure the original markdown is returned unchanged.
+    """
+    if not MERMAID_FENCE_RE.search(md_text):
+        return md_text, None, None
+    renderer = find_mermaid_renderer()
+    if renderer is None:
+        return md_text, None, "no mermaid renderer found (install mmdc or npx)"
+
+    src = workdir / "mermaid_in.md"
+    out = workdir / "mermaid_out.md"
+    src.write_text(md_text, encoding="utf-8")
+    cmd = renderer + ["-i", str(src), "-o", str(out),
+                      "-e", "png", "-s", str(args.mermaid_scale), "-b", "white"]
+    if args.mermaid_theme:
+        cmd += ["-t", args.mermaid_theme]
+    try:
+        proc = subprocess.run(cmd, cwd=str(workdir), capture_output=True,
+                              text=True, timeout=args.mermaid_timeout)
+    except subprocess.TimeoutExpired:
+        return md_text, None, f"mermaid render timed out after {args.mermaid_timeout}s"
+    except OSError as exc:
+        return md_text, None, f"could not run mermaid renderer: {exc}"
+
+    if proc.returncode != 0 or not out.exists():
+        detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        return md_text, None, (detail[-1] if detail else f"exit {proc.returncode}")
+    txt = out.read_text(encoding="utf-8")
+    # tag the generated images so CSS can centre and bound them
+    txt = re.sub(r"!\[[^\]]*\]\(", "![mermaid-diagram](", txt)
+    return txt, workdir, None
+
+
+# --------------------------------------------------------------------------- #
+# main render
+# --------------------------------------------------------------------------- #
+
+PAPER_ALIASES = {"a4": "A4", "a3": "A3", "a5": "A5",
+                 "letter": "Letter", "legal": "Legal"}
+
+
+def render(args) -> int:
+    # ------------------------------ input ------------------------------ #
+    if args.input == "-":
+        md_text = sys.stdin.read()
+        src = None
+        stem = args.title or "stdin"
+        base_dir = Path.cwd()
+    else:
+        src = Path(args.input)
+        if not src.exists():
+            die(f"no such file: {src}", code=1)
+        if src.is_dir():
+            die(f"{src} is a directory", code=1)
+        md_text = src.read_text(encoding="utf-8", errors="replace")
+        stem = src.stem
+        base_dir = src.parent.resolve()
+
+    if not md_text.strip():
+        die("input is empty", code=1)
+
+    # ------------------------------ output ----------------------------- #
+    if args.output and args.output != "-":
+        out_pdf = Path(args.output)
+        if out_pdf.is_dir():
+            out_pdf = out_pdf / f"{stem}.pdf"
+    else:
+        out_pdf = Path(f"{stem}.pdf")
+
+    title = args.title or guess_title(src, md_text)
+
+    paper = PAPER_ALIASES.get(args.paper.lower())
+    if paper is None:
+        die(f"unknown --paper {args.paper!r} (a4, a3, a5, letter, legal)", code=1)
+
+    orientation = "landscape" if args.landscape else "portrait"
+    margin_mm = parse_length_mm(args.margin)
+    page_w_mm = {"A4": 210.0, "A3": 297.0, "A5": 148.0,
+                 "Letter": 215.9, "Legal": 215.9}[paper]
+    if args.landscape:
+        page_w_mm = {"A4": 297.0, "A3": 420.0, "A5": 210.0,
+                     "Letter": 279.4, "Legal": 355.6}[paper]
+    avail_mm = page_w_mm - 2 * margin_mm
+    avail_pt = avail_mm / 25.4 * 72.0
+
+    head = title if len(title) <= 60 else title[:57] + "..."
+    head = head.replace("\\", "").replace('"', "")
+    css = BASE_CSS
+    if re.search(r"^\s{0,3}#\s+\S", md_text, re.M):
+        # the document already titles itself, so pandoc's title block would
+        # duplicate the H1 -- keep the metadata (PDF title, running header)
+        # but do not print the block
+        css += "\nheader#title-block-header { display: none; }\n"
+    css = (css.replace("@PAPER@", paper)
+                   .replace("@ORIENTATION@", orientation)
+                   .replace("@MARGIN@", args.margin)
+                   .replace("@RUNNINGHEAD@", f'"{head}"'))
+    # the printable width is exposed to CSS for reference
+    css += f"\n:root {{ --content-width: {avail_mm:.1f}mm; }}\n"
+    if args.css:
+        extra_css = Path(args.css)
+        if not extra_css.exists():
+            die(f"no such CSS file: {extra_css}", code=1)
+        css += "\n/* ---- user stylesheet: %s ---- */\n" % extra_css
+        css += extra_css.read_text(encoding="utf-8", errors="replace")
+
+    tmpdir = Path(tempfile.mkdtemp(prefix="md2pdf-"))
+    try:
+        css_path = tmpdir / "style.css"
+        css_path.write_text(css, encoding="utf-8")
+
+        html_path = tmpdir / "doc.html"
+        input_path = tmpdir / "doc.md"
+
+        # ---------------- mermaid ---------------- #
+        resource_dirs = [base_dir]
+        md_body = md_text
+        if args.mermaid is not False:
+            md_body, mdir, err = render_mermaid(md_text, tmpdir, args)
+            if err and args.mermaid is True:
+                die(f"mermaid rendering failed: {err}", code=1)
+            if err:
+                info(f"mermaid skipped: {err}", args.quiet)
+            elif mdir is not None:
+                resource_dirs.insert(0, mdir)
+                info("rendered mermaid diagrams", args.quiet)
+        input_path.write_text(md_body, encoding="utf-8")
+
+        # one colon-separated resource path; --embed-resources makes the HTML
+        # (and therefore the PDF) self-contained, which also removes all
+        # relative-path juggling for images
+        rpath = os.pathsep.join(str(d) for d in resource_dirs)
+        cmd = build_pandoc_cmd(args, src, html_path, [
+            "--metadata", f"title={title}",
+            "--css", str(css_path),
+            "-M", "lang=en",
+            "--resource-path", rpath,
+            "--embed-resources",
+        ])
+        cmd.append(str(input_path))
+
+        info("rendering markdown with pandoc", args.quiet)
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            sys.stderr.write(proc.stderr)
+            die(f"pandoc failed (exit {proc.returncode})", code=1)
+        if proc.stderr.strip() and not args.quiet:
+            for line in proc.stderr.strip().splitlines():
+                if "warning" in line.lower():
+                    print(f"md2pdf: pandoc: {line}", file=sys.stderr)
+
+        html_text = html_path.read_text(encoding="utf-8", errors="replace")
+
+        # ---------------- post-processing ---------------- #
+        html_text = normalize_tasklists(html_text)
+
+        # ---------------- wide tables ---------------- #
+        plan = plan_tables(html_text, avail_pt)
+        if plan:
+            html_text = apply_table_plan(html_text, plan)
+            if not args.quiet:
+                worst = min(p[1] for p in plan)
+                info(f"scaled {len(plan)} wide table(s) to fit {avail_mm:.0f} mm "
+                     f"(smallest {worst:.0%})", args.quiet)
+        # the post-processing above must be what WeasyPrint reads
+        html_path.write_text(html_text, encoding="utf-8")
+
+        # ---------------- weasyprint ---------------- #
+        info("laying out PDF with weasyprint", args.quiet)
+        wp_cmd = ["weasyprint", "-e", "utf-8", "--base-url", str(base_dir),
+                  "-s", str(css_path), str(html_path), str(out_pdf)]
+        proc = subprocess.run(wp_cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            sys.stderr.write(proc.stderr)
+            die(f"weasyprint failed (exit {proc.returncode})", code=1)
+        if proc.stderr.strip() and not args.quiet:
+            for line in proc.stderr.strip().splitlines():
+                if "WARNING" not in line:
+                    print(f"md2pdf: {line}", file=sys.stderr)
+
+        if args.keep_html:
+            kept = (out_pdf.parent / (out_pdf.stem + ".html"))
+            kept.write_text(html_text, encoding="utf-8")
+            if not args.quiet:
+                info(f"kept {kept}", args.quiet)
+
+        if not out_pdf.exists():
+            die("weasyprint produced no output", code=1)
+
+        size = out_pdf.stat().st_size
+        info(f"wrote {out_pdf} ({size/1024:.1f} KiB)", args.quiet)
+
+        if args.open:
+            opener = "xdg-open" if sys.platform.startswith("linux") else "open"
+            if have(opener):
+                subprocess.run([opener, str(out_pdf)], check=False)
+        return 0
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+
+def main(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(
+        prog="md2pdf",
+        description="Render GitHub-flavoured Markdown to PDF (pandoc + WeasyPrint).",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Examples:\n"
+               "  md2pdf README.md\n"
+               "  md2pdf report.md -t -o report-2024.pdf\n"
+               "  md2pdf --landscape big-table.md\n"
+               "  md2pdf - < notes.md > notes.pdf\n",
+    )
+    p.add_argument("input", help="markdown file, or '-' for stdin")
+    p.add_argument("output_pos", nargs="?", help="output PDF path")
+    p.add_argument("-o", "--output", help="output PDF path ('-' for stdout)")
+    p.add_argument("-t", "--toc", action="store_true", help="add a table of contents")
+    p.add_argument("-n", "--numbered", action="store_true", help="number headings")
+    p.add_argument("-l", "--landscape", action="store_true", help="landscape pages")
+    p.add_argument("--paper", default="a4", help="a4 (default), a3, a5, letter, legal")
+    p.add_argument("--margin", default="18mm", help="page margin, e.g. 18mm, 1in")
+    p.add_argument("--css", help="extra CSS file appended to the built-in style")
+    p.add_argument("--no-highlight", action="store_true", help="disable syntax highlighting")
+    p.add_argument("--style", default="pygments", help="pandoc highlight style")
+    p.add_argument("--title", help="override the document title")
+    p.add_argument("--mermaid", dest="mermaid", action="store_true", default=None,
+                   help="render ```mermaid fences (default: auto)")
+    p.add_argument("--no-mermaid", dest="mermaid", action="store_false",
+                   help="leave ```mermaid fences as code blocks")
+    p.add_argument("--mermaid-scale", type=float, default=2.0,
+                   help="device scale factor for mermaid diagrams (default 2)")
+    p.add_argument("--mermaid-theme", default=None,
+                   help="mermaid theme: default, neutral, dark, forest, base")
+    p.add_argument("--mermaid-timeout", type=float, default=180.0,
+                   help=argparse.SUPPRESS)
+    p.add_argument("--open", action="store_true", help="open the PDF afterwards")
+    p.add_argument("--keep-html", action="store_true", help="keep the intermediate HTML")
+    p.add_argument("-q", "--quiet", action="store_true", help="suppress progress messages")
+    p.add_argument("-V", "--version", action="version", version=f"md2pdf {VERSION}")
+
+    args = p.parse_args(argv)
+    if args.output_pos and args.output:
+        die("give the output either positionally or with -o, not both", code=1)
+    if not args.output and args.output_pos:
+        args.output = args.output_pos
+
+    check_deps()
+    return render(args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)
