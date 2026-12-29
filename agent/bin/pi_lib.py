@@ -5,6 +5,9 @@ Job layout, in the session log directory:
     index.tsv    one line per job: name, pid, started, log path, command
     <name>.log   combined stdout+stderr of the job
     <name>.rc    exit code, written when the job finishes
+    <name>.status  json progress record, rewritten while a job runs (see
+                 write_status); the UI reads it, so progress never has to be
+                 printed into the conversation to be visible
 
 The log directory is $PI_LOG_DIR when set, otherwise
 ~/.pi/agent/logs/<PI_SESSION_ID or "adhoc">. Scripts never create the parent
@@ -24,6 +27,7 @@ progress, so a job that only repaints is reported as blocked instead of
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
@@ -43,6 +47,9 @@ STALLED_SECONDS = 300.0  # nothing at all + idle cpu this long => stalled
 CPU_ACTIVE_SECONDS = 0.02  # cpu growth over a sample that counts as work
 CPU_IDLE_SECONDS = 3.0  # no cpu for this long => the group is idle
 TCP_LISTEN_FLAG = 0x10000  # SO_ACCEPTCONN in /proc/net/unix
+STATUS_INTERVAL = 1.0  # how often a running job rewrites its status file
+STATUS_FRESH_SECONDS = 3.0  # older than this and a status file is a leftover
+HEARTBEAT_SECONDS = 5.0  # default stdout heartbeat for --progress=stdout
 
 
 def strip_ansi(text: str) -> str:
@@ -578,3 +585,62 @@ def fmt_paint(repaints: int, paint_bytes: int) -> str:
     if not paint_bytes:
         return ""
     return f"{fmt_size(paint_bytes)} paint / {repaints} repaint marks"
+
+
+# --- status records -------------------------------------------------------
+#
+# A status file is a single json object, replaced atomically, so a reader never
+# sees a half-written record. States:
+#
+#   started   spawned by pi-run, nobody is watching it yet
+#   running   somebody is waiting on it
+#   blocked   alive, repaints, no output, no cpu: it waits for input forever
+#   stalled   alive, no output at all, no cpu
+#   exited    finished; rc holds the exit code
+#
+# The UI shows started/running/blocked/stalled while the pid is alive, so a
+# wait that returned early (match, --max) leaves a record the UI can keep
+# displaying without the wait being alive to update it.
+
+LIVE_STATES = ("started", "running", "blocked", "stalled")
+
+
+def status_path(log_path: str) -> str:
+    base = log_path[:-4] if log_path.endswith(".log") else log_path
+    return base + ".status"
+
+
+def write_status(log_path: str, **fields) -> dict:
+    """Atomically replace the status record next to a log. Never raises."""
+    record = {"log": log_path, "updated": time.time()}
+    record.update(fields)
+    target = status_path(log_path)
+    temporary = f"{target}.{os.getpid()}.tmp"
+    try:
+        with open(temporary, "w", encoding="utf-8") as handle:
+            json.dump(record, handle)
+        os.replace(temporary, target)
+    except OSError:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+    return record
+
+
+def read_status(log_path: str) -> dict | None:
+    try:
+        with open(status_path(log_path), "r", encoding="utf-8") as handle:
+            record = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def status_fresh(record: dict | None, max_age: float = STATUS_FRESH_SECONDS) -> bool:
+    if not record:
+        return False
+    try:
+        return time.time() - float(record.get("updated") or 0) <= max_age
+    except (TypeError, ValueError):
+        return False

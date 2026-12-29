@@ -71,7 +71,7 @@ def main(argv: list[str]) -> int:
     rc_path = pi_lib.rc_path(log_path)
     rc_tmp = rc_path + ".tmp"
 
-    for stale in (rc_path, rc_tmp):
+    for stale in (rc_path, rc_tmp, pi_lib.status_path(log_path)):
         try:
             os.unlink(stale)
         except FileNotFoundError:
@@ -104,15 +104,33 @@ def main(argv: list[str]) -> int:
             close_fds=True,
         )
 
+    started = time.time()
     pi_lib.append_index(
         {
             "name": name,
             "pid": process.pid,
-            "started": time.time(),
+            "started": started,
             "log": log_path,
             "command": script,
         },
         directory,
+    )
+    # The status record is what the UI widget shows while the job runs; it is
+    # rewritten by whoever waits on the job, so nothing has to be printed here.
+    pi_lib.write_status(
+        log_path,
+        name=name,
+        pid=process.pid,
+        state="started",
+        started=started,
+        elapsed=0.0,
+        size=0,
+        lines=0,
+        paint_bytes=0,
+        repaint_marks=0,
+        last="",
+        command=script,
+        session=os.environ.get("PI_SESSION_ID") or "adhoc",
     )
     print(f"started {name} pid={process.pid} log={log_path}")
     return 0

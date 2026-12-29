@@ -7,11 +7,13 @@ Usage:
   pi-logs NAME             details for one job (path, command, last lines)
   pi-logs --paths          LOGPATH per job, one per line (for piping)
 
-State comes from the exit-code file, the recorded pid, and the log itself:
-done (rc known), running, unknown (pid gone without writing an exit code, for
-example after a kill), stalled (alive, no bytes and no cpu for five minutes),
-blocked (alive, painting the log but saying nothing and burning no cpu: it is
-waiting for input that cannot arrive, so it will never finish).
+State comes from the job's status record when it is fresh (pi-run and pi-wait
+rewrite it while a job runs), otherwise from the exit-code file, the recorded
+pid, and the log itself: done (rc known), running, unknown (pid gone without
+writing an exit code, for example after a kill), stalled (alive, no bytes and
+no cpu for five minutes), blocked (alive, painting the log but saying nothing
+and burning no cpu: it is waiting for input that cannot arrive, so it will
+never finish).
 
 The "last" column and the tail show output lines only; paint such as progress
 meters and prompt repaints is counted, never printed.
@@ -48,32 +50,98 @@ def idle_flags(jobs: list[dict]) -> dict[int, bool]:
     }
 
 
-def health(job: dict, idle: bool) -> tuple[str, int | None, pi_lib.LogStats]:
+class Snap:
+    """What pi-logs shows about a job, from its status record or from the log."""
+
+    def __init__(
+        self,
+        state: str,
+        rc: int | None,
+        size: int | None,
+        last: str,
+        lines: int,
+        paint: str = "",
+        detail: str = "",
+    ) -> None:
+        self.state = state
+        self.rc = rc
+        self.size = size
+        self.last = last
+        self.lines = lines
+        self.paint = paint
+        self.detail = detail
+
+
+def from_status(record: dict) -> Snap:
+    state = str(record.get("state") or "running")
+    rc = record.get("rc")
+    rc = int(rc) if isinstance(rc, int) else None
+    if state == "exited":
+        state = "done" if rc is not None else "unknown"
+    elif state not in ("blocked", "stalled"):
+        state = "running"
+    try:
+        size = int(record.get("size") or 0)
+        lines = int(record.get("lines") or 0)
+        paint = pi_lib.fmt_paint(
+            int(record.get("repaint_marks") or 0), int(record.get("paint_bytes") or 0)
+        )
+    except (TypeError, ValueError):
+        size, lines, paint = None, 0, ""
+    return Snap(
+        state=state,
+        rc=rc,
+        size=size,
+        last=str(record.get("last") or ""),
+        lines=lines,
+        paint=paint,
+        detail=str(record.get("detail") or ""),
+    )
+
+
+def from_log(job: dict, idle: bool) -> Snap:
     state, rc = pi_lib.job_state(job)
     stats = pi_lib.LogStats(job["log"])
     stats.update()
-    if state != "running":
-        return state, rc, stats
-    quiet = time.time() - pi_lib.file_mtime(job["log"])
-    if idle and stats.painting and quiet < 60:
-        return "blocked", None, stats
-    if idle and quiet >= pi_lib.STALLED_SECONDS:
-        return "stalled", None, stats
-    return "running", None, stats
+    if state == "running":
+        quiet = time.time() - pi_lib.file_mtime(job["log"])
+        if idle and stats.painting and quiet < 60:
+            state = "blocked"
+            rc = None
+        elif idle and quiet >= pi_lib.STALLED_SECONDS:
+            state = "stalled"
+            rc = None
+    try:
+        size = os.path.getsize(job["log"])
+    except OSError:
+        size = None
+    return Snap(
+        state=state,
+        rc=rc,
+        size=size,
+        last=stats.last_output,
+        lines=stats.output_lines,
+        paint=pi_lib.fmt_paint(stats.repaints, stats.paint_size),
+    )
+
+
+def snapshot(job: dict, idle: bool) -> Snap:
+    """The status record is cheap and current; a stale one is useless."""
+    record = pi_lib.read_status(job["log"])
+    if pi_lib.status_fresh(record):
+        return from_status(record)
+    return from_log(job, idle)
 
 
 def row(job: dict, idle: bool, session: str | None = None) -> str:
-    state, rc, stats = health(job, idle)
+    snap = snapshot(job, idle)
     age = pi_lib.fmt_duration(time.time() - job["started"]) if job["started"] else "?"
-    try:
-        size = pi_lib.fmt_size(os.path.getsize(job["log"]))
-    except OSError:
-        size = "?"
-    tail = stats.last_output[:70] if stats.last_output else "(no output)"
-    rc_text = "-" if rc is None else str(rc)
+    size = pi_lib.fmt_size(snap.size) if snap.size is not None else "?"
+    tail = snap.last[:70] if snap.last else "(no output)"
+    rc_text = "-" if snap.rc is None else str(snap.rc)
     fields = [
         job["name"],
-        state,
+        snap.state,
         age,
         f"rc={rc_text}",
         size,
@@ -85,7 +153,8 @@ def row(job: dict, idle: bool, session: str | None = None) -> str:
 
 
 def details(job: dict) -> int:
-    state, rc, _ = health(job, idle_flags([job]).get(job.get("pid"), False))
+    snap = snapshot(job, idle_flags([job]).get(job.get("pid"), False))
+    state, rc = snap.state, snap.rc
     started = (
         time.strftime("%H:%M:%S", time.localtime(job["started"]))
         if job["started"]
@@ -94,7 +163,8 @@ def details(job: dict) -> int:
     if not os.path.exists(job["log"]):
         print(f"pi-logs: no log file for {job['name']!r} at {job['log']}", file=sys.stderr)
     print(f"name    {job['name']}")
-    print(f"state   {state}" + (f" (rc={rc})" if rc is not None else ""))
+    print(f"state   {state}" + (f" (rc={rc})" if rc is not None else "")
+          + (f" · {snap.detail}" if snap.detail else ""))
     print(f"pid     {job['pid'] or '-'}")
     print(f"started {started}")
     print(f"log     {job['log']}")

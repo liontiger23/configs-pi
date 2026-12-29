@@ -4,9 +4,11 @@
 Run: python3 agent/tests/pi_lib.test.py
 """
 
+import json
 import os
 import sys
 import tempfile
+import time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin"))
@@ -107,6 +109,34 @@ finally:
 check("first sample is a baseline", first, 0.0)
 check("cpu grows", second, 2.0)
 check("reaped children do not subtract", third, 2.5)
+
+# status records: the transport between the scripts and the UI widget
+check("status path", pi_lib.status_path("/x/job.log"), "/x/job.status")
+check("status path without .log", pi_lib.status_path("/x/job"), "/x/job.status")
+
+job_log = os.path.join(tempfile.mkdtemp(prefix="pi-status-"), "job.log")
+check("missing status", pi_lib.read_status(job_log), None)
+pi_lib.write_status(job_log, name="job", pid=1, state="running", lines=4)
+record = pi_lib.read_status(job_log)
+check("status round trip", (record["name"], record["state"], record["lines"]), ("job", "running", 4))
+check("status keeps the log path", record["log"], job_log)
+check("status is fresh", pi_lib.status_fresh(record), True)
+check("no temp files left behind", sorted(os.listdir(os.path.dirname(job_log))), ["job.status"])
+
+record["updated"] = time.time() - 30
+with open(pi_lib.status_path(job_log), "w", encoding="utf-8") as handle:
+    json.dump(record, handle)
+check("old status is not fresh", pi_lib.status_fresh(pi_lib.read_status(job_log)), False)
+check("no record is never fresh", pi_lib.status_fresh(None), False)
+
+with open(pi_lib.status_path(job_log), "w", encoding="utf-8") as handle:
+    handle.write("{not json")
+check("broken status is ignored", pi_lib.read_status(job_log), None)
+with open(pi_lib.status_path(job_log), "w", encoding="utf-8") as handle:
+    handle.write("[1, 2]")
+check("non-object status is ignored", pi_lib.read_status(job_log), None)
+
+check("live states", pi_lib.LIVE_STATES, ("started", "running", "blocked", "stalled"))
 
 check("blocked window default", pi_lib.BLOCKED_SECONDS, 30.0)
 check("stalled window default", pi_lib.STALLED_SECONDS, 300.0)
