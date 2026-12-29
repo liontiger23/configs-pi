@@ -29,6 +29,7 @@ Skills and extensions are mostly created and edited by the agent — keep this s
 - [topic-queue](agent/skills/topic-queue/SKILL.md) — conversational queue of topic/task cards processed in mini-sessions: cards live in a per-project `queue/` directory (one markdown file per topic, decisions recorded inside), `QUEUE.md` is the ordered index; bump/park/focus/resume workflows, research dumps kept out of chat
 - [pair](agent/skills/pair/SKILL.md) — pair programmer mode: plan first, do only what is asked, pause and ask on surprises; deep dives only on explicit request
 - [tutor](agent/skills/tutor/SKILL.md) — tutoring mode: Socratic, step-by-step teaching instead of giving answers outright
+- [long-jobs](agent/skills/long-jobs/SKILL.md) — supervising slow commands with [pi-run](agent/bin/pi-run)/[pi-wait](agent/bin/pi-wait)/[pi-logs](agent/bin/pi-logs): one call starts and waits, returns on exit or a log match, detects early failure and stalls; no `sleep`-polling, no `tail -f` loops, no killing `timeout`
 
 ### Themes (`agent/themes/`)
 
