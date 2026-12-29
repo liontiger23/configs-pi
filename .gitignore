@@ -7,3 +7,4 @@ agent/routerai-endpoints.json
 *~
 agent/bin/fd
 agent/logs/
+__pycache__/
