@@ -7,9 +7,14 @@ Usage:
   pi-logs NAME             details for one job (path, command, last lines)
   pi-logs --paths          LOGPATH per job, one per line (for piping)
 
-State is derived from the exit-code file and the recorded pid: done (rc known),
-running (pid alive), unknown (pid gone without writing an exit code, for
-example after a kill).
+State comes from the exit-code file, the recorded pid, and the log itself:
+done (rc known), running, unknown (pid gone without writing an exit code, for
+example after a kill), stalled (alive, no bytes and no cpu for five minutes),
+blocked (alive, painting the log but saying nothing and burning no cpu: it is
+waiting for input that cannot arrive, so it will never finish).
+
+The "last" column and the tail show output lines only; paint such as progress
+meters and prompt repaints is counted, never printed.
 """
 
 from __future__ import annotations
@@ -24,14 +29,47 @@ import pi_lib
 USAGE = "usage: pi-logs [--all] [--paths] [NAME]"
 
 
-def row(job: dict, session: str | None = None) -> str:
+def idle_flags(jobs: list[dict]) -> dict[int, bool]:
+    """Process groups that used no cpu over a short sample, keyed by pid."""
+    pids = {
+        job["pid"]
+        for job in jobs
+        if job.get("pid") and pi_lib.pid_alive(job["pid"]) and pi_lib.read_rc(job["log"]) is None
+    }
+    if not pids:
+        return {}
+    tracks = {pid: pi_lib.CpuTrack(pid) for pid in pids}
+    for track in tracks.values():
+        track.sample()
+    time.sleep(0.2)
+    return {
+        pid: track.sample() <= pi_lib.CPU_ACTIVE_SECONDS
+        for pid, track in tracks.items()
+    }
+
+
+def health(job: dict, idle: bool) -> tuple[str, int | None, pi_lib.LogStats]:
     state, rc = pi_lib.job_state(job)
+    stats = pi_lib.LogStats(job["log"])
+    stats.update()
+    if state != "running":
+        return state, rc, stats
+    quiet = time.time() - pi_lib.file_mtime(job["log"])
+    if idle and stats.painting and quiet < 60:
+        return "blocked", None, stats
+    if idle and quiet >= pi_lib.STALLED_SECONDS:
+        return "stalled", None, stats
+    return "running", None, stats
+
+
+def row(job: dict, idle: bool, session: str | None = None) -> str:
+    state, rc, stats = health(job, idle)
     age = pi_lib.fmt_duration(time.time() - job["started"]) if job["started"] else "?"
     try:
         size = pi_lib.fmt_size(os.path.getsize(job["log"]))
     except OSError:
         size = "?"
-    tail = pi_lib.last_line(job["log"])[:70]
+    tail = stats.last_output[:70] if stats.last_output else "(no output)"
     rc_text = "-" if rc is None else str(rc)
     fields = [
         job["name"],
@@ -47,7 +85,7 @@ def row(job: dict, session: str | None = None) -> str:
 
 
 def details(job: dict) -> int:
-    state, rc = pi_lib.job_state(job)
+    state, rc, _ = health(job, idle_flags([job]).get(job.get("pid"), False))
     started = (
         time.strftime("%H:%M:%S", time.localtime(job["started"]))
         if job["started"]
@@ -62,10 +100,21 @@ def details(job: dict) -> int:
     print(f"log     {job['log']}")
     if job.get("command"):
         print(f"command {job['command']}")
-    tail = pi_lib.tail_lines(job["log"], 5)
-    if tail:
-        print("--- last lines ---")
-        print("\n".join(pi_lib.clip(line, 200) for line in tail))
+    output, repaints, paint_bytes = pi_lib.tail_output(job["log"], 5)
+    skipped = pi_lib.fmt_paint(repaints, paint_bytes)
+    if output:
+        header = "--- last lines"
+        if skipped:
+            header += f" (skipped {skipped})"
+        print(header + " ---")
+        print("\n".join(pi_lib.clip(line, 200) for line in output))
+    if state == "blocked":
+        print(
+            "--- blocked: it repaints the log but produces no output and no cpu;"
+            " it is waiting for input that cannot arrive ---"
+        )
+    elif state == "stalled":
+        print("--- stalled: alive, silent, no cpu ---")
     return 0
 
 
@@ -126,11 +175,12 @@ def main(argv: list[str]) -> int:
         newest.setdefault((session, job["name"]), job)
     jobs = [(session, job) for (session, _), job in newest.items()]
     jobs.sort(key=sort_key, reverse=True)
+    idle = idle_flags([job for _, job in jobs])
     for session, job in jobs:
         if paths_only:
             print(job["log"])
         else:
-            print(row(job, session[:8] if session else None))
+            print(row(job, idle.get(job.get("pid"), False), session[:8] if session else None))
     return 0
 
 

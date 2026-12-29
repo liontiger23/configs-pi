@@ -29,7 +29,8 @@ Skills and extensions are mostly created and edited by the agent — keep this s
 - [topic-queue](agent/skills/topic-queue/SKILL.md) — conversational queue of topic/task cards processed in mini-sessions: cards live in a per-project `queue/` directory (one markdown file per topic, decisions recorded inside), `QUEUE.md` is the ordered index; bump/park/focus/resume workflows, research dumps kept out of chat
 - [pair](agent/skills/pair/SKILL.md) — pair programmer mode: plan first, do only what is asked, pause and ask on surprises; deep dives only on explicit request
 - [tutor](agent/skills/tutor/SKILL.md) — tutoring mode: Socratic, step-by-step teaching instead of giving answers outright
-- [long-jobs](agent/skills/long-jobs/SKILL.md) — supervising slow commands with [pi-run](agent/bin/pi-run)/[pi-wait](agent/bin/pi-wait)/[pi-logs](agent/bin/pi-logs): one call starts and waits, returns on exit or a log match, detects early failure and stalls; no `sleep`-polling, no `tail -f` loops, no killing `timeout`
+- [long-jobs](agent/skills/long-jobs/SKILL.md) — supervising slow commands with [pi-run](agent/bin/pi-run)/[pi-wait](agent/bin/pi-wait)/[pi-logs](agent/bin/pi-logs): one call starts and waits, returns on exit or a log match, detects early failure, stalls, and jobs that only repaint their log instead of making progress; no `sleep`-polling, no `tail -f` loops, no killing `timeout`
+- [md2pdf](agent/skills/md2pdf/SKILL.md) — turning Markdown into a shareable PDF with [md2pdf](agent/bin/md2pdf): when to render a document instead of pasting it, and the options worth knowing
 
 ### Themes (`agent/themes/`)
 
@@ -43,10 +44,10 @@ Skills and extensions are mostly created and edited by the agent — keep this s
 Pi puts `agent/bin/` first on `PATH` in every bash call and `bootstrap` symlinks `~/.pi` to the clone, so these need no install step.
 
 - [md2pdf](agent/bin/md2pdf) — GitHub-flavoured Markdown → PDF (pandoc + WeasyPrint): GFM tables, task lists and footnotes, GitHub alerts, TOC, syntax highlighting, Mermaid fences, wide tables shrunk to fit
-- [pi-run](agent/bin/pi-run) — start a command as a detached job with a persistent log, print its handle (`started NAME pid=… log=…`) and return immediately
-- [pi-wait](agent/bin/pi-wait) — block until the job exits, a log line matches `-m`, a failure pattern matches `-f` (exit 3), or output goes quiet (`-q`, exit 4); `--max` stops waiting without killing the job (exit 5); prints a heartbeat line every `--every` seconds while waiting
-- [pi-logs](agent/bin/pi-logs) — list this session's jobs (`--all` for every session, `--paths` for logs only), or show one job's details
-- [pi_lib.py](agent/bin/pi_lib.py) — shared job index, log reader, and tail helpers for the `pi-*` scripts
+- [pi-run](agent/bin/pi-run) — start a command as a detached job with a persistent log, print its handle (`started NAME pid=… log=…`) and return immediately; one `--` argument is a shell line, several are the command and its arguments
+- [pi-wait](agent/bin/pi-wait) — block until the job exits, a log line matches `-m`, a failure pattern matches `-f` (exit 3), output goes quiet (`-q`, exit 4), the job stalls, or it only repaints its log while idling (`blocked`, exit 6); `--max` stops waiting without killing the job (exit 5); prints a heartbeat line every `--every` seconds while waiting
+- [pi-logs](agent/bin/pi-logs) — list this session's jobs (`--all` for every session, `--paths` for logs only), or show one job's details; states include `blocked` and `stalled`, and paint is counted, never printed
+- [pi_lib.py](agent/bin/pi_lib.py) — shared job index, log reader/classifier (output vs paint), CPU and socket probes, and tail helpers for the `pi-*` scripts
 
 Long builds and test suites otherwise get driven by `sleep N; tail log` polling, which burns minutes of wall clock with nothing visible, or by a `timeout` that kills work which was about to finish. `pi-wait` returns the moment something happens, never kills, and leaves a log that later commands can `grep` instead of re-running the build.
 
@@ -56,3 +57,4 @@ Long builds and test suites otherwise get driven by `sleep N; tail log` polling,
 - `agent/bin/fd` is a local binary and is gitignored; everything else in `agent/bin/` is committed
 - `agent/auth.json` contains API keys and OAuth tokens — never commit it
 - Extension tests live in `agent/tests/` and run against the real extension files via the jiti loader bundled with pi: `node --import ~/.local/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/jiti/lib/jiti-register.mjs agent/tests/<name>.test.ts`
+- The `agent/bin` helpers are stdlib Python; their log classification (output vs paint, blocked detection) is covered by `python3 agent/tests/pi_lib.test.py`
