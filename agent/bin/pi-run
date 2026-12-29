@@ -22,6 +22,7 @@ import subprocess
 import sys
 import time
 
+sys.dont_write_bytecode = True  # keep the tracked script directory clean
 import pi_lib
 
 USAGE = "usage: pi-run [NAME] -- COMMAND..."

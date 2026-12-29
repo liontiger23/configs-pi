@@ -18,6 +18,7 @@ import os
 import sys
 import time
 
+sys.dont_write_bytecode = True  # keep the tracked script directory clean
 import pi_lib
 
 USAGE = "usage: pi-logs [--all] [--paths] [NAME]"

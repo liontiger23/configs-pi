@@ -9,3 +9,4 @@ agent/routerai-endpoints.json
 /agent/bin/pi
 agent/bin/fd
 agent/logs/
+__pycache__/
