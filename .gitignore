@@ -5,3 +5,5 @@ agent/models-store.json
 agent/trust.json
 agent/routerai-endpoints.json
 *~
+/agent/install
+/agent/bin/pi
